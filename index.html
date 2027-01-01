@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<!-- 動画を画面の上端まで広げるため、ステータスバーの下まで描画する -->
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="VideoPlayer2">
+<meta name="theme-color" content="#0f0f0f">
+<meta name="build" content="video-player-v2-00000000-000000"><!-- CIが置換: index.htmlとsw.jsで同一のビルドID -->
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>VideoPlayer</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    color-scheme: light dark;
+    --accent: #4a9eff; --danger: #e05555;
+    --primary: #1a6fd4; --bg: #fff; --text: #151515;
+    --surface: #f4f4f4; --surface2: #e4e4e4; --text2: #666;
+    --outline: rgba(0,0,0,.2); --outline2: rgba(0,0,0,.1);
+    --st: env(safe-area-inset-top, 0px); --sb: env(safe-area-inset-bottom, 0px);
+    --sl: env(safe-area-inset-left, 0px); --sr: env(safe-area-inset-right, 0px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --primary: #4a9eff; --bg: #0f0f0f; --text: #f0f0f0;
+      --surface: #1a1a1a; --surface2: #252525; --text2: #9a9a9a;
+      --outline: rgba(255,255,255,.15); --outline2: rgba(255,255,255,.08);
+    }
+  }
+  html, body { height: 100%; overflow: hidden; overscroll-behavior: none; background: var(--bg); }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Yu Gothic UI', sans-serif; color: var(--text);
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%;
+  }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; touch-action: manipulation; }
+  button:focus-visible, .tile:focus-visible, #seek:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  svg { display: block; fill: currentColor; pointer-events: none; }
+  [hidden] { display: none !important; }
+
+  /* 画面は2つ：サムネイル一覧 ／ 全画面の再生画面 */
+  #list, #player { position: fixed; top: 0; left: 0; right: 0; height: 100dvh; }
+  @media (display-mode: standalone) { #list, #player { height: 100vh; } } /* ホーム画面アプリで下に隙間が出るのを防ぐ */
+
+  /* ===== 一覧 ===== */
+  #list { display: flex; flex-direction: column; background: var(--bg); }
+  /* ステータスバーの文字は常に白なので、ライトモードでも読めるよう後ろを暗くする */
+  #list::before { content: ''; height: var(--st); background: #0f0f0f; flex-shrink: 0; }
+  header {
+    display: flex; align-items: center; flex-shrink: 0;
+    padding: 6px calc(12px + var(--sr)) 6px calc(12px + var(--sl)); border-bottom: 1px solid var(--outline2);
+  }
+  header h1 { flex: 1; min-width: 0; font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .btn { display: inline-flex; align-items: center; gap: 4px; min-height: 40px; padding: 6px 12px; border-radius: 6px; font-size: 14px; white-space: nowrap; margin-left: 8px; }
+  .btn:active, .icon:active { opacity: .6; }
+  #addBtn { background: var(--primary); color: #fff; }
+  #clearBtn { border: 1px solid rgba(224,85,85,.4); color: var(--danger); }
+  .icon { width: 48px; height: 48px; flex-shrink: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+  .icon.on { color: var(--accent); }
+  #grid {
+    flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; align-content: start;
+    padding: 8px calc(8px + var(--sr)) calc(8px + var(--sb)) calc(8px + var(--sl));
+  }
+  @media (max-width: 520px) { #grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); } } /* Split View など幅が狭いとき */
+  .tile {
+    position: relative; width: 100%; aspect-ratio: 1.6; border-radius: 6px; overflow: hidden;
+    background: var(--surface2); color: var(--text2); display: flex; align-items: center; justify-content: center;
+  }
+  .tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  .tile.cur::after { content: ''; position: absolute; inset: 0; border: 2px solid var(--accent); border-radius: 6px; }
+  #empty { flex: 1; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 13px; line-height: 22px; color: var(--text2); padding: 16px; }
+
+  /* ===== 再生画面 ===== */
+  #player { background: #000; color: #fff; overflow: hidden; }
+  #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; will-change: transform; }
+  #neighbor { position: absolute; inset: 0; background: #000 no-repeat center / contain; visibility: hidden; will-change: transform; }
+  #touch { position: absolute; inset: 0; touch-action: none; }
+  .arrow { position: absolute; top: 50%; transform: translateY(-50%); font-size: 28px; opacity: .25; pointer-events: none; }
+  #arrowL { left: calc(12px + var(--sl)); } #arrowR { right: calc(12px + var(--sr)); }
+  .hint { position: absolute; top: 50%; pointer-events: none; font-variant-numeric: tabular-nums; }
+  #speedHint { left: 50%; transform: translate(-50%, -50%); font-size: 30px; font-weight: 700; background: rgba(0,0,0,.6); border-radius: 20px; padding: 12px 24px; }
+  #seekHint { transform: translateY(-50%); font-size: 22px; font-weight: 600; background: rgba(0,0,0,.5); border-radius: 28px; padding: 12px 20px; }
+  #seekHint.l { left: calc(56px + var(--sl)); } #seekHint.r { right: calc(56px + var(--sr)); }
+  #zoomReset {
+    position: absolute; top: calc(10px + var(--st)); right: calc(10px + var(--sr)); min-height: 36px; font-size: 12px;
+    background: rgba(0,0,0,.6); border-radius: 18px; padding: 5px 14px; transition: top .2s;
+  }
+  #player.ctl #zoomReset { top: calc(72px + var(--st)); } /* 操作部が出ている間は鍵マークと重ならない位置へ */
+  .bar { position: absolute; left: 0; right: 0; opacity: 0; visibility: hidden; transition: opacity .25s, visibility .25s; }
+  #player.ctl .bar { opacity: 1; visibility: visible; }
+  #topBar {
+    top: 0; display: flex; align-items: center; background: linear-gradient(rgba(0,0,0,.65), transparent);
+    padding: calc(8px + var(--st)) calc(16px + var(--sr)) 24px calc(8px + var(--sl));
+  }
+  #title { flex: 1; min-width: 0; margin-left: 12px; font-size: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #speedBtn { font-size: 15px; font-weight: 600; background: rgba(0,0,0,.4); border: 1px solid rgba(255,255,255,.5); border-radius: 18px; padding: 6px 12px; min-height: 36px; margin: 0 4px 0 8px; }
+  #bottomBar {
+    bottom: 0; background: linear-gradient(transparent, rgba(0,0,0,.45), rgba(0,0,0,.7));
+    padding: 24px calc(16px + var(--sr)) calc(6px + var(--sb)) calc(16px + var(--sl));
+  }
+  .seekRow { display: flex; align-items: center; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .seekRow span { min-width: 52px; } #dur { text-align: right; }
+  #seek { flex: 1; height: 48px; margin: 0 12px; position: relative; touch-action: none; cursor: pointer; --p: 0; }
+  #seek::before { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 3px; margin-top: -1.5px; border-radius: 2px;
+    background: linear-gradient(to right, var(--accent) calc(var(--p) * 100%), rgba(255,255,255,.4) calc(var(--p) * 100%)); }
+  #seek::after { content: ''; position: absolute; top: 50%; left: calc(var(--p) * (100% - 18px)); width: 18px; height: 18px; margin-top: -9px; border-radius: 50%; background: var(--accent); }
+  .btnRow { position: relative; height: 64px; display: flex; align-items: center; justify-content: center; gap: 36px; }
+  .btnRow > .icon.main { width: 64px; height: 64px; }
+  .modes { position: absolute; right: 0; display: flex; gap: 4px; }
+  .modes .icon { color: var(--accent); } .modes .icon.off { color: rgba(255,255,255,.4); }
+  @media (max-width: 600px) { /* 幅が狭いときは左右の端に分ける */
+    .btnRow { gap: 24px; } .modes { left: 0; justify-content: space-between; pointer-events: none; } .modes .icon { pointer-events: auto; }
+  }
+
+  /* ===== 通知・ダイアログ・取り込み中 ===== */
+  #toast {
+    position: fixed; left: 50%; bottom: calc(80px + var(--sb)); transform: translateX(-50%); z-index: 50; max-width: 90vw;
+    font-size: 13px; color: var(--text); background: var(--surface2); border: 1px solid var(--outline); border-radius: 20px; padding: 10px 18px;
+    opacity: 0; transition: opacity .2s; pointer-events: none;
+  }
+  #toast.show { opacity: 1; }
+  #player:not([hidden]) ~ #toast { bottom: calc(150px + var(--sb)); } /* 再生画面ではシークバーに重ねない */
+  dialog {
+    margin: auto; width: min(420px, calc(100vw - 48px)); border: 0; border-radius: 24px; padding: 24px;
+    background: var(--surface); color: var(--text); font-size: 15px; line-height: 1.7;
+  }
+  dialog::backdrop { background: rgba(0,0,0,.5); }
+  dialog h2 { font-size: 20px; font-weight: 600; margin-bottom: 12px; }
+  #dlgText { white-space: pre-line; overflow-wrap: anywhere; }
+  #dlgBtns { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 20px; }
+  #dlgBtns button { min-height: 44px; padding: 8px 14px; border-radius: 22px; font-weight: 600; font-size: 14px; color: var(--primary); }
+  #dlgBtns button.danger { color: var(--danger); }
+  #progress { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; }
+  #progress > div { width: 78%; max-width: 320px; background: var(--surface); border-radius: 16px; padding: 24px 28px; text-align: center; }
+  #pLabel { font-size: 13px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #pTrack { height: 8px; margin: 14px 0 12px; border-radius: 4px; background: var(--surface2); overflow: hidden; }
+  #pFill { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  #pPct { font-size: 24px; font-weight: 600; color: var(--accent); }
+</style>
+</head>
+<body>
+
+<div id="list">
+  <header>
+    <h1>▶ VideoPlayer</h1>
+    <button class="btn" id="addBtn"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>動画を追加</button>
+    <button class="btn" id="clearBtn">全削除</button>
+    <button class="icon castBtn" aria-label="画面をキャスト"><svg width="22" height="22" viewBox="0 0 24 24"><path/></svg></button>
+    <button class="icon lockBtn" id="listLock" hidden><svg width="26" height="26" viewBox="0 0 24 24"><path/></svg></button>
+  </header>
+  <div id="grid"></div>
+  <div id="empty" hidden><p>「動画を追加」で<br>ファイルを選択してください<br><br>複数選択に対応しています<br>サムネイルを長押しすると削除できます</p></div>
+  <input type="file" id="file" hidden multiple accept="video/mp4,video/quicktime,video/x-m4v,video/avi,video/webm,video/x-matroska">
+</div>
+
+<div id="player" hidden>
+  <video id="video" playsinline webkit-playsinline preload="auto"></video>
+  <div id="neighbor"></div>
+  <div class="arrow" id="arrowL">‹</div><div class="arrow" id="arrowR">›</div>
+  <div class="hint" id="speedHint" hidden></div><div class="hint" id="seekHint" hidden></div>
+  <div id="touch"></div>
+  <button id="zoomReset" hidden>× リセット</button>
+
+  <div class="bar" id="topBar">
+    <button class="icon" id="backBtn" aria-label="一覧に戻る"><svg width="30" height="30" viewBox="0 0 24 24"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg></button>
+    <div id="title"></div>
+    <button id="speedBtn" aria-label="再生速度を等速に戻す" hidden></button>
+    <button class="icon castBtn" aria-label="画面をキャスト"><svg width="26" height="26" viewBox="0 0 24 24"><path/></svg></button>
+    <button class="icon lockBtn"><svg width="26" height="26" viewBox="0 0 24 24"><path/></svg></button>
+  </div>
+
+  <div class="bar" id="bottomBar">
+    <div class="seekRow">
+      <span id="cur">0:00</span>
+      <div id="seek" role="slider" tabindex="0" aria-label="再生位置" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+      <span id="dur">0:00</span>
+    </div>
+    <div class="btnRow">
+      <button class="icon" id="prevBtn" aria-label="前の動画"><svg width="36" height="36" viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+      <button class="icon main" id="playBtn" aria-label="再生・一時停止"><svg width="52" height="52" viewBox="0 0 24 24"><path/></svg></button>
+      <button class="icon" id="nextBtn" aria-label="次の動画"><svg width="36" height="36" viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
+      <div class="modes">
+        <button class="icon" id="repeatBtn"><svg width="26" height="26" viewBox="0 0 24 24"><path/></svg></button>
+        <button class="icon" id="loopBtn" aria-label="プレイリスト周回"><svg width="26" height="26" viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="progress" hidden><div><div id="pLabel"></div><div id="pTrack"><div id="pFill"></div></div><div id="pPct">0%</div></div></div>
+<dialog id="dlg"><h2 id="dlgTitle"></h2><p id="dlgText"></p><div id="dlgBtns"></div></dialog>
+<div id="toast" role="status"></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const ICON = {
+  play: 'M8 5v14l11-7z', pause: 'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
+  next: 'M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z',
+  repeatOne: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-4-2V9h-1l-2 1v1h1.5v4H13z',
+  cast: 'M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11z',
+  castOn: 'M1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm18-7H5v1.63c3.96 1.28 7.09 4.41 8.37 8.37H19V7zM1 10v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11zm20-7H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z',
+  lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z',
+  unlock: 'M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h1.9c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z',
+};
+const setIcon = (btn, d) => btn.querySelector('path').setAttribute('d', d);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const clampAbs = (v, m) => Math.max(-m, Math.min(m, v));
+
+// 同じ github.io に置いた他のアプリと混ざらないよう、保存名にはすべて接頭辞を付ける
+const PREF = 'videoPlayerV2.';
+const pref = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(PREF + k)) ?? d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(PREF + k, JSON.stringify(v)); } catch (e) {} },
+};
+
+// ===== 保存（IndexedDB） =====
+// 動画本体(blobs)と一覧情報(meta)を分ける。サムネイルを書き直すときに数百MBの動画まで書き直さないため
+const DB_NAME = 'videoPlayerV2';
+let db = null;
+function openDB() {
+  return new Promise((res, rej) => {
+    const q = indexedDB.open(DB_NAME, 1);
+    q.onupgradeneeded = () => {
+      q.result.createObjectStore('meta', { keyPath: 'id' });
+      q.result.createObjectStore('blobs');
+    };
+    q.onsuccess = () => { db = q.result; db.onclose = () => { db = null; }; res(db); };
+    q.onerror = () => rej(q.error);
+  });
+}
+/** 取引を1つ行う。iOS は裏に回したあと接続が切れることがあるので、切れていたら開き直す */
+async function withTx(mode, fn) {
+  const run = () => new Promise((res, rej) => {
+    const t = db.transaction(['meta', 'blobs'], mode);
+    let out;
+    t.oncomplete = () => res(out && 'result' in out ? out.result : out);
+    t.onerror = e => e.preventDefault && rej(t.error || e.target.error);
+    t.onabort = () => rej(t.error || new Error('保存が中断されました'));
+    out = fn(t.objectStore('meta'), t.objectStore('blobs'));
+  });
+  if (!db) await openDB();
+  try { return await run(); }
+  catch (e) {
+    if (e && (e.name === 'InvalidStateError' || /connection/i.test(e.message || ''))) { await openDB(); return run(); }
+    throw e;
+  }
+}
+/** ファイル名の昇順（数字は自然順：file2 < file10） */
+async function loadAll() {
+  const list = await withTx('readonly', m => m.getAll());
+  return list.sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true, sensitivity: 'base' }));
+}
+const getBlob = id => withTx('readonly', (m, b) => b.get(id));
+
+const isQuota = e => !!e && (e.name === 'QuotaExceededError' || e.code === 22);
+/** 1本保存する。iOS は動画の保存が散発的に失敗するので、間を置いて5回まで試す。戻り値 'ok' / 'quota' / 'fail' */
+async function saveVideo(item, blob) {
+  for (let i = 0; i < 5; i++) {
+    if (i) await sleep(300 * i);
+    try { await withTx('readwrite', (m, b) => { b.put(blob, item.id); m.put(item); }); return 'ok'; }
+    catch (e) { if (isQuota(e)) return 'quota'; }
+  }
+  return 'fail';
+}
+
+// ===== サムネイル =====
+const THUMB_W = 540, THUMB_H = 338, MAX_THUMB_TRIES = 4;
+/** ほぼ真っ黒な画像か。16×16 点の明るさの平均と最大で判定する */
+function isDark(canvas) {
+  const c = document.createElement('canvas'); c.width = c.height = 16;
+  const x = c.getContext('2d'); x.drawImage(canvas, 0, 0, 16, 16);
+  const d = x.getImageData(0, 0, 16, 16).data;
+  let sum = 0, max = 0;
+  for (let i = 0; i < d.length; i += 4) { const l = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000; sum += l; if (l > max) max = l; }
+  return sum / 256 < 16 && max < 48;
+}
+/** 10%地点（最大3秒）のフレームを 1.6:1 に中央クロップする。暗ければ 10%・25%・50% 地点で取り直す */
+async function makeThumb(blob) {
+  const v = document.createElement('video');
+  v.muted = v.defaultMuted = true; v.playsInline = true; v.preload = 'auto';
+  v.setAttribute('muted', ''); v.setAttribute('playsinline', '');
+  // iOS は画面内の構造に入っていて大きさのある動画でないと、フレームを描かないことがある
+  v.style.cssText = 'position:fixed;left:-9999px;top:0;width:120px;height:68px;opacity:.01;pointer-events:none';
+  document.body.appendChild(v);
+  const url = URL.createObjectURL(blob);
+  const once = (ev, ms) => new Promise(r => {
+    const end = ok => { clearTimeout(t); v.removeEventListener(ev, yes); v.removeEventListener('error', no); r(ok); };
+    const yes = () => end(true), no = () => end(false);
+    const t = setTimeout(no, ms);
+    v.addEventListener(ev, yes); v.addEventListener('error', no);
+  });
+  let thumb = null, dur = 0;
+  try {
+    const loaded = once('loadeddata', 10000);
+    v.src = url; v.load();
+    if (await loaded && v.videoWidth) {
+      dur = isFinite(v.duration) ? v.duration : 0;
+      // iOS は一度再生しないとフレームを取り出せないため、消音で動かして起こす
+      await Promise.race([v.play().catch(() => {}), sleep(1500)]);
+      v.pause();
+      const times = dur > 0 ? [...new Set([Math.min(3, dur / 10), dur / 10, dur / 4, dur / 2])] : [0.1];
+      const c = document.createElement('canvas'); c.width = THUMB_W; c.height = THUMB_H;
+      const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+      for (const t of times) {
+        const seeked = once('seeked', 4000);
+        v.currentTime = t;
+        await seeked; await sleep(60); // シーク直後は前のフレームが残ることがあるので少し待つ
+        const w = v.videoWidth, h = v.videoHeight, ar = THUMB_W / THUMB_H;
+        const sw = w / h > ar ? h * ar : w, sh = w / h > ar ? h : w / ar;
+        x.drawImage(v, (w - sw) / 2, (h - sh) / 2, sw, sh, 0, 0, THUMB_W, THUMB_H);
+        thumb = c.toDataURL('image/jpeg', 0.85);
+        if (!isDark(c)) break;
+      }
+    }
+  } catch (e) {}
+  v.removeAttribute('src'); try { v.load(); } catch (e) {}
+  v.remove(); URL.revokeObjectURL(url);
+  return { thumb, dur };
+}
+let repairing = false;
+/** サムネイルの無い動画を裏で作り直す。同時に動画を開くと再生の邪魔になるので、一覧画面にいる間だけ行う */
+async function repairThumbs() {
+  if (repairing) return;
+  repairing = true;
+  try {
+    for (const v of videos.filter(v => !v.thumb && (v.tries || 0) < MAX_THUMB_TRIES)) {
+      while (playing || importing || document.hidden) await sleep(1000);
+      if (!videos.includes(v)) continue;
+      const blob = await getBlob(v.id);
+      const r = blob ? await makeThumb(blob) : { thumb: null, dur: 0 };
+      if (!videos.includes(v)) continue; // 作っている間に削除された
+      if (r.thumb) { v.thumb = r.thumb; if (r.dur) v.dur = r.dur; } else v.tries = (v.tries || 0) + 1;
+      await withTx('readwrite', m => { m.put(v); });
+      if (r.thumb) renderGrid();
+    }
+  } catch (e) {} finally { repairing = false; }
+}
+
+// ===== 状態 =====
+const video = $('video'), player = $('player');
+let videos = [], currentIdx = -1, objectURL = null;
+let playing = false;                       // 再生画面を開いているか
+let importing = false;
+let speed = 1, duration = 0;
+let repeatOne = pref.get('repeatOne', true); // true = 同じ動画をリピート / false = 終わったら次へ
+let loopMode = pref.get('loopMode', true);   // プレイリスト周回
+let locked = pref.get('locked', false);      // 読み込み直しが起きてもロックが外れないよう保存する
+const hasVideo = () => currentIdx >= 0;
+const casting = () => !!video.webkitCurrentPlaybackTargetIsWireless;
+
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2500);
+}
+/** ダイアログを出し、押されたボタンの値を返す（外側のタップは null） */
+const dlg = $('dlg');
+function ask({ title = '', text, buttons }) {
+  return new Promise(res => {
+    if (dlg.open) return res(null);
+    $('dlgTitle').hidden = !title; $('dlgTitle').textContent = title; $('dlgText').textContent = text;
+    let out = null, downOutside = false;
+    $('dlgBtns').replaceChildren(...buttons.map(b => {
+      const el = document.createElement('button');
+      el.textContent = b.label; if (b.danger) el.className = 'danger';
+      el.onclick = () => { out = b.value; dlg.close(); if (b.run) b.run(); };
+      return el;
+    }));
+    // 長押しで出た直後に指を離しても閉じないよう、外側を「押し始めた」ときだけ閉じる
+    dlg.onpointerdown = e => { downOutside = e.target === dlg && !inside(e); };
+    dlg.onclick = e => { if (downOutside && e.target === dlg && !inside(e)) dlg.close(); };
+    dlg.onclose = () => res(out);
+    dlg.showModal();
+  });
+}
+function inside(e) { const r = dlg.getBoundingClientRect(); return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom; }
+
+function formatTime(s) {
+  if (!(s > 0)) return '0:00';
+  s = Math.floor(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+const formatSpeed = s => s.toFixed(2) + 'x';
+
+// ===== 一覧 =====
+function renderGrid() {
+  $('empty').hidden = videos.length > 0; $('grid').hidden = !videos.length;
+  $('grid').replaceChildren(...videos.map((v, i) => {
+    const b = document.createElement('button');
+    b.className = 'tile' + (i === currentIdx ? ' cur' : ''); b.setAttribute('aria-label', v.name);
+    if (v.thumb) { const im = new Image(); im.src = v.thumb; im.alt = ''; im.draggable = false; b.append(im); }
+    else b.innerHTML = `<svg width="36" height="36" viewBox="0 0 24 24"><path d="${ICON.play}"/></svg>`;
+    onPress(b, () => openPlayer(videos.indexOf(v)), () => deleteVideo(v));
+    return b;
+  }));
+}
+/** タップと長押しを振り分ける。スクロールで指が動いたら長押しにしない */
+function onPress(el, tap, long) {
+  let timer = 0, fired = false, sx = 0, sy = 0;
+  const stop = () => clearTimeout(timer);
+  el.addEventListener('pointerdown', e => {
+    if (e.button) return;
+    fired = false; sx = e.clientX; sy = e.clientY; stop();
+    timer = setTimeout(() => { fired = true; long(); }, 500);
+  });
+  el.addEventListener('pointermove', e => { if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) stop(); });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) el.addEventListener(ev, stop);
+  el.addEventListener('contextmenu', e => e.preventDefault());
+  el.addEventListener('click', () => { stop(); if (fired) fired = false; else tap(); });
+}
+async function deleteVideo(v) {
+  if (await ask({ text: `「${v.name}」を削除しますか？`, buttons: [{ label: 'キャンセル' }, { label: '削除', value: 1, danger: true }] }) !== 1) return;
+  try { await withTx('readwrite', (m, b) => { m.delete(v.id); b.delete(v.id); }); }
+  catch (e) { return toast('削除できませんでした'); }
+  const cur = videos[currentIdx];
+  if (cur === v) stopVideo();
+  videos = videos.filter(x => x !== v);
+  currentIdx = cur && cur !== v ? videos.indexOf(cur) : -1;
+  renderGrid(); toast('削除しました');
+}
+$('clearBtn').onclick = async () => {
+  if (!videos.length) return;
+  if (await ask({ text: '保存済みの動画をすべて削除しますか？', buttons: [{ label: 'キャンセル' }, { label: 'すべて削除', value: 1, danger: true }] }) !== 1) return;
+  try { await withTx('readwrite', (m, b) => { m.clear(); b.clear(); }); }
+  catch (e) { return toast('削除できませんでした'); }
+  stopVideo(); videos = []; renderGrid(); toast('すべて削除しました');
+};
+
+// ===== 動画の追加 =====
+$('addBtn').onclick = () => {
+  if (locked) return toast('ロック中は動画を追加できません。先にロックを解除してください');
+  $('file').click();
+};
+function setProgress(f, label) {
+  const p = Math.round(Math.max(0, Math.min(1, f)) * 100);
+  $('pFill').style.width = p + '%'; $('pPct').textContent = p + '%'; $('pLabel').textContent = label;
+}
+$('file').onchange = async e => {
+  const files = [...e.target.files];
+  if (!files.length || importing) return;
+  importing = true;
+  const total = files.length;
+  let added = 0, skipped = 0, failed = 0, quota = 0;
+  setProgress(0, '追加の準備中…'); $('progress').hidden = false;
+  try {
+    for (let i = 0; i < total; i++) {
+      const f = files[i], label = `追加中 (${i + 1}/${total})  ${f.name}`;
+      setProgress(i / total, label);
+      if (videos.some(v => v.name === f.name)) { skipped++; continue; } // 同じ名前は保存済みとして飛ばす
+      const r = await makeThumb(f);
+      setProgress((i + 0.5) / total, label);
+      const item = { id: Math.max(Date.now(), ...videos.map(v => v.id + 1)), name: f.name, thumb: r.thumb, dur: r.dur, addedAt: Date.now() };
+      const res = await saveVideo(item, f);
+      if (res === 'ok') { added++; videos.push(item); }
+      else if (res === 'quota') { quota = total - i; break; } // 残りも入らないので打ち切る
+      else failed++;
+      setProgress((i + 1) / total, label);
+    }
+    const cur = videos[currentIdx];
+    videos = await loadAll();
+    currentIdx = cur ? videos.findIndex(v => v.id === cur.id) : -1; // 並べ替え後も同じ動画を指すようにする
+    renderGrid();
+    setProgress(1, quota ? '容量不足で中断' : failed ? `完了（${failed}件失敗）` : '完了');
+    await sleep(350);
+  } finally { importing = false; $('progress').hidden = true; e.target.value = ''; }
+  let msg = `${added}件追加`;
+  if (skipped) msg += ` / 重複${skipped}件`;
+  if (failed) msg += ` / 失敗${failed}件`;
+  if (quota) ask({ text: `${msg}\n\n保存容量が足りないため、残り${quota}件は追加できませんでした。\n不要な動画を削除してから、もう一度追加してください。`, buttons: [{ label: 'OK' }] });
+  else toast(msg);
+  repairThumbs();
+};
+
+// ===== 再生 =====
+/** dir=+1 で次、-1 で前。無ければ -1 */
+function neighborIndex(dir) {
+  const n = videos.length;
+  if (!n) return -1;
+  if (currentIdx < 0) return dir > 0 ? 0 : n - 1;
+  const i = currentIdx + dir;
+  return i >= 0 && i < n ? i : loopMode ? (dir > 0 ? 0 : n - 1) : -1;
+}
+let playSeq = 0;
+async function play(idx, startAt = 0, autoplay = true) {
+  const v = videos[idx];
+  if (!v) return;
+  const seq = ++playSeq;
+  currentIdx = idx; duration = v.dur || 0; resetZoom();
+  $('title').textContent = v.name.replace(/\.[^.]+$/, '');
+  showPos(startAt);
+  let blob = null;
+  try { blob = await getBlob(v.id); } catch (e) {}
+  if (seq !== playSeq) return; // 読み出している間に別の動画が選ばれた
+  if (!blob) return toast('この動画は再生できませんでした');
+  const old = objectURL;
+  objectURL = URL.createObjectURL(blob);
+  video.src = objectURL;
+  if (old) URL.revokeObjectURL(old);
+  video.loop = repeatOne;
+  video.defaultPlaybackRate = video.playbackRate = speed;
+  if (startAt > 0) video.addEventListener('loadedmetadata', () => {
+    if (seq === playSeq) video.currentTime = Math.min(startAt, Math.max(0, video.duration - 0.5));
+  }, { once: true });
+  video.load();
+  if (autoplay) video.play().catch(() => {}); // 始められなければ一時停止のまま（操作部が出ている）
+}
+function stopVideo() {
+  playSeq++; currentIdx = -1; duration = 0;
+  video.pause(); video.removeAttribute('src'); video.load();
+  if (objectURL) { URL.revokeObjectURL(objectURL); objectURL = null; }
+}
+const togglePlay = () => { if (hasVideo()) video.paused ? video.play().catch(() => {}) : video.pause(); };
+const move = dir => { const i = neighborIndex(dir); if (i >= 0) play(i); };
+
+function openPlayer(idx) {
+  playing = true; player.hidden = false; $('list').hidden = true;
+  play(idx);
+  showControls(false); // 再生を始めたら操作部は隠し、タップで出す
+}
+function closePlayer() {
+  video.pause(); playing = false;
+  player.hidden = true; $('list').hidden = false;
+  renderGrid();
+  // 直前に見ていた動画が見えていなければそこまで送る
+  const t = $('grid').children[currentIdx];
+  if (t) t.scrollIntoView({ block: 'nearest' });
+}
+
+// ===== 操作部：再生中は最後の操作から3秒で隠す =====
+let hideTimer = 0;
+const controlsShown = () => player.classList.contains('ctl');
+function showControls(on) {
+  player.classList.toggle('ctl', on);
+  clearTimeout(hideTimer);
+  if (on && !video.paused && !seeking) hideTimer = setTimeout(() => { if (!video.paused) showControls(false); }, 3000);
+}
+for (const id of ['topBar', 'bottomBar']) $(id).addEventListener('pointerdown', () => showControls(true));
+
+let seeking = false;
+function showPos(t) {
+  const p = duration > 0 ? Math.max(0, Math.min(1, t / duration)) : 0;
+  $('seek').style.setProperty('--p', p.toFixed(4));
+  $('seek').setAttribute('aria-valuenow', Math.round(p * 100));
+  $('seek').setAttribute('aria-valuetext', formatTime(t));
+  $('cur').textContent = formatTime(t); $('dur').textContent = formatTime(duration);
+}
+let wake = null;
+/** 再生中は画面を消さない（使えない環境では何もしない） */
+async function keepAwake(on) {
+  try {
+    if (on && !wake && navigator.wakeLock) { wake = await navigator.wakeLock.request('screen'); wake.onrelease = () => { wake = null; }; if (video.paused) keepAwake(false); }
+    else if (!on && wake) await wake.release();
+  } catch (e) {}
+}
+function syncPlayIcon() { setIcon($('playBtn'), video.paused ? ICON.play : ICON.pause); }
+video.addEventListener('play', () => { syncPlayIcon(); if (controlsShown()) showControls(true); keepAwake(true); });
+video.addEventListener('pause', () => { syncPlayIcon(); keepAwake(false); if (playing && !video.ended) showControls(true); });
+video.addEventListener('timeupdate', () => { if (!seeking) showPos(video.currentTime); });
+video.addEventListener('loadedmetadata', () => { if (isFinite(video.duration)) duration = video.duration; showPos(video.currentTime); });
+video.addEventListener('ended', () => { // リピート中は loop で繰り返すので、ここに来るのは「次へ」のときだけ
+  const i = neighborIndex(+1);
+  if (i >= 0) play(i); else showControls(true);
+});
+video.addEventListener('error', () => { if (hasVideo() && video.getAttribute('src')) { toast('この動画は再生できませんでした'); showControls(true); } });
+
+$('backBtn').onclick = closePlayer;
+$('playBtn').onclick = togglePlay;
+$('prevBtn').onclick = () => move(-1);
+$('nextBtn').onclick = () => move(+1);
+
+// シークバー
+const seekEl = $('seek');
+let seekTarget = 0;
+function seekFrom(e) {
+  const r = seekEl.getBoundingClientRect();
+  seekTarget = Math.max(0, Math.min(1, (e.clientX - r.left - 9) / (r.width - 18))) * duration;
+  showPos(seekTarget);
+  // 動かしている間は前のシークが終わってから次を出す（溜まると iPad で固まる）
+  if (!video.seeking) video.fastSeek ? video.fastSeek(seekTarget) : (video.currentTime = seekTarget);
+}
+seekEl.addEventListener('pointerdown', e => {
+  if (!hasVideo() || !duration || seeking) return;
+  seeking = true; clearTimeout(hideTimer);
+  try { seekEl.setPointerCapture(e.pointerId); } catch (x) {}
+  seekFrom(e);
+});
+seekEl.addEventListener('pointermove', e => { if (seeking) seekFrom(e); });
+for (const ev of ['pointerup', 'pointercancel']) seekEl.addEventListener(ev, () => {
+  if (!seeking) return;
+  video.currentTime = seekTarget; // 離したら正確な位置へ
+  seeking = false; showControls(true);
+});
+seekEl.addEventListener('keydown', e => {
+  const s = { ArrowLeft: -10, ArrowRight: 10 }[e.key];
+  if (s) { e.preventDefault(); seekBy(s); showControls(true); }
+});
+function seekBy(s) {
+  if (!hasVideo()) return;
+  const t = Math.max(0, Math.min(duration || Infinity, video.currentTime + s));
+  video.currentTime = t; showPos(t);
+}
+
+/** 0.05 刻みに丸め、0.25〜4.00 倍に収める。動画を切り替えても保つ */
+function changeSpeed(s) {
+  speed = Math.max(0.25, Math.min(4, Math.round(s * 20) / 20));
+  video.defaultPlaybackRate = video.playbackRate = speed;
+  $('speedBtn').hidden = speed === 1; $('speedBtn').textContent = formatSpeed(speed);
+}
+$('speedBtn').onclick = () => { changeSpeed(1); toast('再生速度を 1.00x に戻しました'); };
+
+function syncModes() {
+  setIcon($('repeatBtn'), repeatOne ? ICON.repeatOne : ICON.next);
+  $('repeatBtn').setAttribute('aria-label', repeatOne ? '同じ動画をリピート' : '次の動画へ');
+  $('loopBtn').classList.toggle('off', !loopMode); $('loopBtn').setAttribute('aria-pressed', loopMode);
+  video.loop = repeatOne;
+}
+$('repeatBtn').onclick = () => { repeatOne = !repeatOne; pref.set('repeatOne', repeatOne); syncModes(); toast(repeatOne ? '🔂 同じ動画をリピート' : '⏭ 終わったら次の動画へ'); };
+$('loopBtn').onclick = () => { loopMode = !loopMode; pref.set('loopMode', loopMode); syncModes(); toast(loopMode ? 'プレイリスト周回ON' : 'プレイリスト周回OFF'); };
+
+// ===== ロック =====
+// Web アプリからは iPad のホーム操作や通知を止められない。そこは iPadOS の「アクセスガイド」に任せ、使い方を案内する
+function syncLock() {
+  for (const b of document.querySelectorAll('.lockBtn')) {
+    setIcon(b, locked ? ICON.lock : ICON.unlock); b.classList.toggle('on', locked);
+    b.setAttribute('aria-label', locked ? '長押しでロック解除' : 'ロック');
+  }
+  $('listLock').hidden = !locked; // 一覧画面ではロック中だけ鍵マークを出す
+}
+function setLocked(on) { locked = on; pref.set('locked', on); syncLock(); }
+async function lockApp() {
+  if (!pref.get('lockGuideSeen', false)) {
+    const r = await ask({
+      title: 'アプリをロックしますか？',
+      text: 'ロック中はキャストの操作と動画の追加ができなくなります。解除は鍵マークの長押しです。\n\nホームに戻る操作や通知も止めるには、iPad の「アクセスガイド」を一緒に使ってください。\n1. 設定 → アクセシビリティ → アクセスガイド をオン\n2. このアプリを開いたまま、トップボタン（またはホームボタン）を3回押して「開始」',
+      buttons: [{ label: 'キャンセル' }, { label: 'ロックする', value: 1 }],
+    });
+    if (r !== 1) return;
+    pref.set('lockGuideSeen', true);
+  }
+  setLocked(true);
+  toast('ロックしました。ホーム操作も止めるにはトップ（ホーム）ボタンを3回押してください');
+}
+for (const b of document.querySelectorAll('.lockBtn')) onPress(b,
+  () => locked ? toast('鍵マークを長押しするとロックを解除できます') : lockApp(),
+  () => { if (locked) { setLocked(false); toast('ロックを解除しました'); } else lockApp(); });
+
+// ===== 画面のキャスト =====
+// 画面全体はコントロールセンターの「画面ミラーリング」で映す（アプリからは開けない）。
+// 動画だけを送る AirPlay は Safari の接続先選択を呼び出せる
+function syncCast() {
+  for (const b of document.querySelectorAll('.castBtn')) { setIcon(b, casting() ? ICON.castOn : ICON.cast); b.classList.toggle('on', casting()); }
+}
+video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', syncCast);
+const showPicker = () => { try { video.webkitShowPlaybackTargetPicker(); } catch (e) { toast('接続先を開けませんでした'); } };
+for (const b of document.querySelectorAll('.castBtn')) b.onclick = () => {
+  if (locked) return toast('ロック中はキャストの操作はできません。先にロックを解除してください');
+  const canPick = !!video.webkitShowPlaybackTargetPicker && hasVideo();
+  if (casting()) return ask({ title: '画面のキャスト', text: '動画をテレビに映しています。\n解除するには、次の画面で「iPad」を選んでください。',
+    buttons: [{ label: '閉じる' }, { label: 'キャストを解除', danger: true, run: showPicker }] });
+  ask({ title: '画面のキャスト',
+    text: 'iPad の画面をテレビに映します。\n1. 画面の右上の角から下へスライドして、コントロールセンターを開く\n2. 「画面ミラーリング」を押して、テレビを選ぶ\n\n解除も同じ場所の「ミラーリングを停止」から行えます。',
+    buttons: [{ label: '閉じる' }, ...(canPick ? [{ label: '動画だけを送る（AirPlay）', run: showPicker }] : [])] });
+};
+
+// ===== 動画上の操作 =====
+// タップ=操作部の表示／再生・一時停止、ダブルタップ=左半分で10秒戻る・右半分で10秒進む、
+// 2本指の上下スライド=再生速度、1本指の下スライド=一覧に戻る、左右スワイプ=前後の動画、ピンチ=拡大（拡大中は1本指で移動）
+const touch = $('touch'), nb = $('neighbor');
+const EDGE = 40, SPEED_STEP = 8, SWIPE_MIN = 45, SWIPE_MAX_Y = 55, SLOP_V = 12, SLOP_H = 8, TAP_SLOP = 10, PINCH_SLOP = 24, CLOSE = 120, DOUBLE_MS = 280;
+let scale = 1, panX = 0, panY = 0, slide = 0, closeDrag = 0, slideBusy = false;
+function applyTransform(ms = 0, ease = 'ease-out') {
+  video.style.transition = ms ? `transform ${ms}ms ${ease}, opacity ${ms}ms` : 'none';
+  video.style.transform = `translate3d(${slide + panX}px, ${panY + closeDrag}px, 0) scale(${scale})`;
+  // 下へ引くほど少し薄くして、離せば一覧に戻ることを示す
+  video.style.opacity = 1 - Math.min(0.6, closeDrag / (player.clientHeight || 1));
+  $('zoomReset').hidden = scale <= 1.05;
+}
+function resetZoom() { scale = 1; panX = panY = 0; applyTransform(); }
+$('zoomReset').onclick = resetZoom;
+
+let speedTimer = 0;
+function hintSpeed() {
+  $('speedHint').textContent = formatSpeed(speed); $('speedHint').hidden = false;
+  clearTimeout(speedTimer); speedTimer = setTimeout(() => { $('speedHint').hidden = true; }, 800);
+}
+let seekSide = 0, lastSeekAt = 0, seekSum = 0, seekTimer = 0;
+/** 10秒移動。直後にもう一度タップすれば同じ向きにさらに10秒ずつ足していく */
+function seekTen(side) {
+  const now = performance.now();
+  seekSum = side === seekSide && now - lastSeekAt < 700 ? seekSum + 10 : 10;
+  lastSeekAt = now; seekSide = side;
+  seekBy(side * 10);
+  const h = $('seekHint');
+  h.textContent = (side < 0 ? '−' : '＋') + seekSum + '秒'; h.className = 'hint ' + (side < 0 ? 'l' : 'r'); h.hidden = false;
+  clearTimeout(seekTimer); seekTimer = setTimeout(() => { h.hidden = true; seekSide = 0; }, 700);
+}
+let tapTimer = 0, lastTapAt = 0;
+function handleTap(x) {
+  if (!hasVideo()) return;
+  const now = performance.now(), side = x < touch.clientWidth / 2 ? -1 : 1;
+  if ((side === seekSide && now - lastSeekAt < 700) || (tapTimer && now - lastTapAt < DOUBLE_MS)) {
+    clearTimeout(tapTimer); tapTimer = 0; return seekTen(side);
+  }
+  lastTapAt = now;
+  tapTimer = setTimeout(() => { tapTimer = 0; if (playing) controlsShown() ? togglePlay() : showControls(true); }, DOUBLE_MS);
+}
+
+function placeNeighbor(ms = 0, ease = 'ease-out') {
+  nb.style.transition = ms ? `transform ${ms}ms ${ease}` : 'none';
+  nb.style.transform = `translate3d(${slide + (g.dir > 0 ? -1 : 1) * touch.clientWidth}px, 0, 0)`;
+}
+function arrows(dir) { $('arrowL').style.opacity = dir > 0 ? .9 : .25; $('arrowR').style.opacity = dir < 0 ? .9 : .25; }
+async function cancelSlide() {
+  slideBusy = true; slide = 0; arrows(0);
+  applyTransform(350); placeNeighbor(350);
+  await sleep(350);
+  nb.style.visibility = 'hidden'; slideBusy = false;
+}
+/** 新しい動画の最初のフレームが描かれるまで待つ（前の動画の残像対策。最大1秒） */
+function firstFrame() {
+  return Promise.race([sleep(1000), new Promise(r => {
+    video.addEventListener('loadeddata', () => video.requestVideoFrameCallback ? video.requestVideoFrameCallback(r) : setTimeout(r, 50), { once: true });
+  })]);
+}
+async function slideTo(idx, dir) {
+  slideBusy = true;
+  const ease = 'cubic-bezier(.4,0,.2,1)';
+  slide = dir * touch.clientWidth;
+  applyTransform(450, ease); placeNeighbor(450, ease);
+  await sleep(460);
+  arrows(0);
+  if (!playing) { slide = 0; applyTransform(); nb.style.visibility = 'hidden'; slideBusy = false; return; }
+  slide = 0; // 隣の動画の幕は中央に置いたまま、裏で動画を切り替える
+  const ready = firstFrame();
+  play(idx);
+  await ready;
+  nb.style.transition = 'opacity 200ms'; nb.style.opacity = 0;
+  await sleep(200);
+  nb.style.visibility = 'hidden'; nb.style.opacity = 1; slideBusy = false;
+}
+
+/** 進行中の操作。mode は Android 版と同じ名前 */
+let g = { dir: 0 };
+const pts = new Map();
+const pos = e => { const r = touch.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+touch.addEventListener('touchstart', e => e.preventDefault(), { passive: false }); // 長押しの選択や拡大鏡を出さない
+touch.addEventListener('pointerdown', e => {
+  if (e.button || !playing) return;
+  try { touch.setPointerCapture(e.pointerId); } catch (x) {}
+  const p = pos(e);
+  pts.set(e.pointerId, p);
+  if (pts.size === 1) {
+    const mode = scale > 1.05 ? 'pan' : p.x < EDGE || p.x > touch.clientWidth - EDGE ? 'edge' : 'undecided';
+    g = { mode, id: e.pointerId, start: p, last: p, pan0: { x: panX, y: panY }, dir: 0 };
+  } else if (pts.size === 2 && !['hslide', 'twoDone'].includes(g.mode)) {
+    // 2本目の指（1本指の下スライドを始めていたら取り消す）
+    if (g.mode === 'close') { closeDrag = 0; applyTransform(200); }
+    const [a, b] = [...pts.values()];
+    Object.assign(g, { mode: 'two', dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, scale0: scale, speed0: speed, pan0: { x: panX, y: panY } });
+  }
+});
+touch.addEventListener('pointermove', e => {
+  if (!pts.has(e.pointerId)) return;
+  const p = pos(e), W = touch.clientWidth, H = touch.clientHeight;
+  pts.set(e.pointerId, p);
+  if (['two', 'pinch', 'speed'].includes(g.mode)) {
+    if (pts.size < 2) return;
+    const [a, b] = [...pts.values()];
+    const dist = Math.hypot(a.x - b.x, a.y - b.y), dy = (a.y + b.y) / 2 - g.mid.y, dx = (a.x + b.x) / 2 - g.mid.x;
+    // 間隔が変われば拡大（ピンチ）、間隔を保ったまま上下に動けば再生速度
+    if (g.mode === 'two') {
+      if (Math.abs(dist - g.dist) > PINCH_SLOP) g.mode = 'pinch';
+      else if (Math.abs(dy) > SLOP_V && Math.abs(dy) > Math.abs(dx) && hasVideo()) g.mode = 'speed';
+    }
+    if (g.mode === 'pinch') {
+      const ns = Math.max(1, Math.min(5, g.scale0 * dist / g.dist)), r = ns / g.scale0;
+      const cx = g.mid.x - W / 2, cy = g.mid.y - H / 2;
+      scale = ns;
+      panX = clampAbs(cx - r * (cx - g.pan0.x), (ns - 1) * W / 2);
+      panY = clampAbs(cy - r * (cy - g.pan0.y), (ns - 1) * H / 2);
+      applyTransform();
+    } else if (g.mode === 'speed') {
+      // 上へ動かすと速く、下へ動かすと遅く
+      changeSpeed(g.speed0 + Math.round(-(dy + (dy < 0 ? SLOP_V : -SLOP_V)) / SPEED_STEP) * 0.05);
+      hintSpeed();
+    }
+    return;
+  }
+  if (e.pointerId !== g.id) return;
+  g.last = p;
+  const dx = p.x - g.start.x, dy = p.y - g.start.y;
+  if (g.mode === 'undecided') {
+    if (Math.abs(dy) > SLOP_V && Math.abs(dy) > Math.abs(dx)) g.mode = dy > 0 ? 'close' : 'ignored';
+    else if (Math.abs(dx) > SLOP_H && Math.abs(dx) > Math.abs(dy)) {
+      const ni = hasVideo() && !slideBusy ? neighborIndex(dx > 0 ? -1 : 1) : -1;
+      if (ni < 0) g.mode = 'ignored'; // 隣の動画が無ければ横スライドを始めない
+      else {
+        g.mode = 'hslide'; g.ni = ni; g.dir = Math.sign(dx);
+        nb.style.backgroundImage = videos[ni].thumb ? `url("${videos[ni].thumb}")` : 'none';
+        nb.style.opacity = 1; nb.style.visibility = 'visible'; arrows(g.dir);
+      }
+    }
+  }
+  if (g.mode === 'pan') {
+    panX = clampAbs(g.pan0.x + dx, (scale - 1) * W / 2); panY = clampAbs(g.pan0.y + dy, (scale - 1) * H / 2);
+    applyTransform();
+  } else if (g.mode === 'close') { closeDrag = Math.max(0, dy - SLOP_V); applyTransform(); }
+  else if (g.mode === 'hslide') { slide = g.dir > 0 ? Math.max(0, dx) : Math.min(0, dx); applyTransform(); placeNeighbor(); }
+});
+function endPointer(e, cancelled) {
+  if (!pts.delete(e.pointerId)) return;
+  if (['two', 'pinch', 'speed'].includes(g.mode)) { // 1本だけ残った指は無視する
+    if (g.mode === 'pinch' && scale < 1.05) resetZoom();
+    g.mode = 'twoDone'; return;
+  }
+  if (e.pointerId !== g.id) return;
+  const mode = g.mode, dx = g.last.x - g.start.x, dy = g.last.y - g.start.y;
+  g.mode = 'ignored';
+  if (mode === 'close') {
+    const go = !cancelled && closeDrag > CLOSE;
+    closeDrag = 0;
+    if (go) { applyTransform(); closePlayer(); } else applyTransform(200);
+  } else if (mode === 'hslide') {
+    if (cancelled || Math.abs(dy) > SWIPE_MAX_Y || Math.abs(slide) < SWIPE_MIN) cancelSlide(); else slideTo(g.ni, g.dir);
+  } else if (!cancelled && ['pan', 'undecided', 'edge'].includes(mode) && Math.abs(dx) < TAP_SLOP && Math.abs(dy) < TAP_SLOP) handleTap(g.last.x);
+}
+touch.addEventListener('pointerup', e => endPointer(e, false));
+touch.addEventListener('pointercancel', e => endPointer(e, true));
+for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, e => e.preventDefault(), { passive: false }); // ページ自体の拡大を防ぐ
+
+// ===== 起動・中断・更新 =====
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return;
+  const v = videos[currentIdx];
+  pref.set('lastId', v ? v.id : null);
+  if (!casting()) video.pause(); // テレビに送っている間は止めない
+});
+// 読み込み直し（新しい版への更新）のときだけ、見ていた画面と位置に戻す
+const RESUME = PREF + 'resume';
+function takeResume() { try { const r = JSON.parse(sessionStorage.getItem(RESUME)); sessionStorage.removeItem(RESUME); return r; } catch (e) { return null; } }
+if ('serviceWorker' in navigator) {
+  let reloadPending = false;
+  const had = !!navigator.serviceWorker.controller;
+  const tryReload = () => {
+    if (!reloadPending || importing || dlg.open || !video.paused) return;
+    const v = videos[currentIdx];
+    if (playing && v) try { sessionStorage.setItem(RESUME, JSON.stringify({ id: v.id, t: video.currentTime })); } catch (e) {}
+    location.reload();
+  };
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { reg.update().catch(() => {}); tryReload(); } });
+  }).catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (had) { reloadPending = true; tryReload(); } });
+}
+// 保存した動画を iPadOS が空き容量のために自動で消さないよう求める（断られても動作は同じ）
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+syncPlayIcon(); syncModes(); syncLock(); syncCast();
+(async () => {
+  try { videos = await loadAll(); }
+  catch (e) { renderGrid(); return toast('保存領域を開けませんでした。アプリを開き直してください'); }
+  const r = takeResume(), ri = r ? videos.findIndex(v => v.id === r.id) : -1;
+  if (ri >= 0) {
+    playing = true; player.hidden = false; $('list').hidden = true;
+    play(ri, r.t, false); showControls(true);
+  } else {
+    const last = pref.get('lastId', null), li = videos.findIndex(v => v.id === last);
+    if (li >= 0) play(li, 0, false); // 前回見ていた動画に枠を付ける
+    else if (videos.length) toast(`${videos.length}件の動画が保存されています`);
+  }
+  renderGrid();
+  const t = $('grid').children[currentIdx]; if (t && !playing) t.scrollIntoView({ block: 'nearest' });
+  repairThumbs();
+})();
+</script>
+</body>
+</html>
