@@ -64,6 +64,7 @@
   #grid {
     flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
     display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; align-content: start;
+    grid-auto-rows: max-content; /* 既定の auto だと、画面に収まらない本数のとき行が縮み、サムネイルの下側が次の行に隠れる */
     padding: 8px calc(8px + var(--sr)) calc(8px + var(--sb)) calc(8px + var(--sl));
   }
   @media (max-width: 520px) { #grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); } } /* Split View など幅が狭いとき */
@@ -487,7 +488,7 @@ function neighborIndex(dir) {
   return i >= 0 && i < n ? i : loopMode ? (dir > 0 ? 0 : n - 1) : -1;
 }
 let playSeq = 0;
-async function play(idx, startAt = 0, autoplay = true) {
+async function play(idx, startAt = 0, autoplay = true, preload = null) {
   const v = videos[idx];
   if (!v) return;
   const seq = ++playSeq;
@@ -495,7 +496,7 @@ async function play(idx, startAt = 0, autoplay = true) {
   $('title').textContent = v.name.replace(/\.[^.]+$/, '');
   showPos(startAt);
   let blob = null;
-  try { blob = await getBlob(v.id); } catch (e) {}
+  try { blob = await (preload || getBlob(v.id)); } catch (e) {}
   if (seq !== playSeq) return; // 読み出している間に別の動画が選ばれた
   if (!blob) return toast('この動画は再生できませんでした');
   const old = objectURL;
@@ -672,10 +673,15 @@ for (const b of document.querySelectorAll('.castBtn')) b.onclick = () => {
 // タップ=操作部の表示／再生・一時停止、ダブルタップ=左半分で10秒戻る・右半分で10秒進む、
 // 2本指の上下スライド=再生速度、1本指の下スライド=一覧に戻る、左右スワイプ=前後の動画、ピンチ=拡大（拡大中は1本指で移動）
 const touch = $('touch'), nb = $('neighbor');
-const EDGE = 40, SPEED_STEP = 8, SWIPE_MIN = 45, SWIPE_MAX_Y = 55, SLOP_V = 12, SLOP_H = 8, TAP_SLOP = 10, PINCH_SLOP = 24, CLOSE = 120, DOUBLE_MS = 280;
+// Android の 1dp は 1/160 インチ、iPad の 1px は 1/132 インチ（mini は約 1/163）。指の実際の移動量が同じになるよう換算する
+const DP = Math.min(screen.width, screen.height) <= 744 ? 1 : 132 / 160;
+const EDGE = 40 * DP, SPEED_STEP = 8 * DP, SWIPE_MIN = 45 * DP, SLOP_V = 12 * DP, SLOP_H = 8 * DP, TAP_SLOP = 10 * DP, PINCH_SLOP = 24 * DP, CLOSE = 120 * DP, DOUBLE_MS = 280;
+// 横スワイプの縦ぶれの許容量。画面が広いぶん長く払うと弧を描くので、スマホと同じ角度（約20度）までは認める
+const swipeMaxY = dx => Math.max(55 * DP, Math.abs(dx) * 0.37);
+const EASE = 'cubic-bezier(.4,0,.2,1)'; // Android 版（FastOutSlowIn）と同じ緩急
 let scale = 1, panX = 0, panY = 0, slide = 0, closeDrag = 0, slideBusy = false;
-function applyTransform(ms = 0, ease = 'ease-out') {
-  video.style.transition = ms ? `transform ${ms}ms ${ease}, opacity ${ms}ms` : 'none';
+function applyTransform(ms = 0) {
+  video.style.transition = ms ? `transform ${ms}ms ${EASE}, opacity ${ms}ms ${EASE}` : 'none';
   video.style.transform = `translate3d(${slide + panX}px, ${panY + closeDrag}px, 0) scale(${scale})`;
   // 下へ引くほど少し薄くして、離せば一覧に戻ることを示す
   video.style.opacity = 1 - Math.min(0.6, closeDrag / (player.clientHeight || 1));
@@ -711,34 +717,40 @@ function handleTap(x) {
   tapTimer = setTimeout(() => { tapTimer = 0; if (playing) controlsShown() ? togglePlay() : showControls(true); }, DOUBLE_MS);
 }
 
-function placeNeighbor(ms = 0, ease = 'ease-out') {
-  nb.style.transition = ms ? `transform ${ms}ms ${ease}` : 'none';
+function placeNeighbor(ms = 0) {
+  nb.style.transition = ms ? `transform ${ms}ms ${EASE}` : 'none';
   nb.style.transform = `translate3d(${slide + (g.dir > 0 ? -1 : 1) * touch.clientWidth}px, 0, 0)`;
 }
 function arrows(dir) { $('arrowL').style.opacity = dir > 0 ? .9 : .25; $('arrowR').style.opacity = dir < 0 ? .9 : .25; }
+let slideSeq = 0;
+/** 元の位置へ戻す。戻っている途中でも次のスワイプを受け付ける */
 async function cancelSlide() {
-  slideBusy = true; slide = 0; arrows(0);
+  const seq = slideSeq;
+  slide = 0; arrows(0);
   applyTransform(350); placeNeighbor(350);
   await sleep(350);
-  nb.style.visibility = 'hidden'; slideBusy = false;
+  if (seq === slideSeq) nb.style.visibility = 'hidden'; // 次のスワイプが始まっていたら触らない
 }
-/** 新しい動画の最初のフレームが描かれるまで待つ（前の動画の残像対策。最大1秒） */
+/**
+ * 新しい動画の最初のフレームが描かれるまで待つ（前の動画の残像対策。最大1秒）。
+ * 幕が動画を完全に覆っている間は描画の通知が来ないことがあるので、読み込みから 0.1 秒で先へ進む
+ */
 function firstFrame() {
   return Promise.race([sleep(1000), new Promise(r => {
-    video.addEventListener('loadeddata', () => video.requestVideoFrameCallback ? video.requestVideoFrameCallback(r) : setTimeout(r, 50), { once: true });
+    video.addEventListener('loadeddata', () => { setTimeout(r, 100); if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(r); }, { once: true });
   })]);
 }
 async function slideTo(idx, dir) {
   slideBusy = true;
-  const ease = 'cubic-bezier(.4,0,.2,1)';
   slide = dir * touch.clientWidth;
-  applyTransform(450, ease); placeNeighbor(450, ease);
+  applyTransform(450); placeNeighbor(450);
+  const blob = getBlob(videos[idx].id).catch(() => null); // 動いている間に読み出しておき、切り替えの待ちを減らす
   await sleep(460);
   arrows(0);
   if (!playing) { slide = 0; applyTransform(); nb.style.visibility = 'hidden'; slideBusy = false; return; }
   slide = 0; // 隣の動画の幕は中央に置いたまま、裏で動画を切り替える
   const ready = firstFrame();
-  play(idx);
+  play(idx, 0, true, blob);
   await ready;
   nb.style.transition = 'opacity 200ms'; nb.style.opacity = 0;
   await sleep(200);
@@ -754,6 +766,7 @@ touch.addEventListener('pointerdown', e => {
   if (e.button || !playing) return;
   try { touch.setPointerCapture(e.pointerId); } catch (x) {}
   const p = pos(e);
+  if (e.isPrimary) pts.clear(); // 離した通知が届かなかった指が残ると、次の1本指が2本指と誤認される
   pts.set(e.pointerId, p);
   if (pts.size === 1) {
     const mode = scale > 1.05 ? 'pan' : p.x < EDGE || p.x > touch.clientWidth - EDGE ? 'edge' : 'undecided';
@@ -801,7 +814,7 @@ touch.addEventListener('pointermove', e => {
       const ni = hasVideo() && !slideBusy ? neighborIndex(dx > 0 ? -1 : 1) : -1;
       if (ni < 0) g.mode = 'ignored'; // 隣の動画が無ければ横スライドを始めない
       else {
-        g.mode = 'hslide'; g.ni = ni; g.dir = Math.sign(dx);
+        g.mode = 'hslide'; g.ni = ni; g.dir = Math.sign(dx); slideSeq++;
         nb.style.backgroundImage = videos[ni].thumb ? `url("${videos[ni].thumb}")` : 'none';
         nb.style.opacity = 1; nb.style.visibility = 'visible'; arrows(g.dir);
       }
@@ -827,7 +840,7 @@ function endPointer(e, cancelled) {
     closeDrag = 0;
     if (go) { applyTransform(); closePlayer(); } else applyTransform(200);
   } else if (mode === 'hslide') {
-    if (cancelled || Math.abs(dy) > SWIPE_MAX_Y || Math.abs(slide) < SWIPE_MIN) cancelSlide(); else slideTo(g.ni, g.dir);
+    if (cancelled || Math.abs(dy) > swipeMaxY(dx) || Math.abs(slide) < SWIPE_MIN) cancelSlide(); else slideTo(g.ni, g.dir);
   } else if (!cancelled && ['pan', 'undecided', 'edge'].includes(mode) && Math.abs(dx) < TAP_SLOP && Math.abs(dy) < TAP_SLOP) handleTap(g.last.x);
 }
 touch.addEventListener('pointerup', e => endPointer(e, false));
