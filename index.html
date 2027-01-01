@@ -284,7 +284,7 @@ async function saveVideo(item, blob) {
 
 // ===== サムネイル =====
 const THUMB_W = 540, THUMB_H = 338, MAX_THUMB_TRIES = 4;
-const THUMB_VER = 2; // サムネイルの選び方の版。古い版で作ったものは起動時に一度だけ点検する
+const THUMB_VER = 3; // サムネイルの作り方の版。古い版で作ったもの・作れなかったものは起動時に点検し直す
 const PLAIN = 20;    // 絵の変化がこれより小さければ、真っ黒・真っ白などほぼ一色とみなす
 /** 絵の変化の大きさ。32×32 点の色のばらつき（標準偏差）で測る。一色なら 0 に近い */
 function detail(img) {
@@ -299,7 +299,16 @@ function detail(img) {
   }
   return out;
 }
-/** 10%地点（最大3秒）のフレームを 1.6:1 に中央クロップする。ほぼ一色なら別の場面を順に試し、どれも一色なら一番絵のあるものを使う */
+/** いま映っている場面を 1.6:1 に中央クロップして取り出す */
+function grabFrame(v) {
+  const w = v.videoWidth, h = v.videoHeight, ar = THUMB_W / THUMB_H;
+  const c = document.createElement('canvas'); c.width = THUMB_W; c.height = THUMB_H;
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+  const sw = w / h > ar ? h * ar : w, sh = w / h > ar ? h : w / ar;
+  x.drawImage(v, (w - sw) / 2, (h - sh) / 2, sw, sh, 0, 0, THUMB_W, THUMB_H);
+  return { score: detail(c), url: () => c.toDataURL('image/jpeg', 0.85) };
+}
+/** 10%地点（最大3秒）のフレームを使う。ほぼ一色なら別の場面を順に試し、どれも一色なら一番絵のあるものを使う */
 async function makeThumb(blob) {
   const v = document.createElement('video');
   v.muted = v.defaultMuted = true; v.playsInline = true; v.preload = 'auto';
@@ -316,23 +325,20 @@ async function makeThumb(blob) {
   });
   let thumb = null, dur = 0, best = -1;
   try {
-    const loaded = once('loadeddata', 10000);
+    let bad = false;
+    v.addEventListener('error', () => { bad = true; });
     v.src = url; v.load();
-    if (await loaded && v.videoWidth) {
+    // iOS は再生を始めるまで中身を読まないことがあるため、先に消音で動かして起こす。長い動画は読み込みに時間がかかるので長めに待つ
+    v.play().catch(() => {});
+    for (let i = 0; i < 300 && !bad && !playing && !(v.readyState >= 2 && v.videoWidth); i++) await sleep(100);
+    if (v.readyState >= 2 && v.videoWidth) {
       dur = isFinite(v.duration) ? v.duration : 0;
-      // iOS は一度再生しないとフレームを取り出せないため、消音で動かして起こす
-      await Promise.race([v.play().catch(() => {}), sleep(1500)]);
       v.pause();
       const times = dur > 0 ? [...new Set([Math.min(3, dur / 10), ...[.1, .25, .5, .35, .65, .8, .18].map(k => dur * k)])] : [0.1];
-      const c = document.createElement('canvas'); c.width = THUMB_W; c.height = THUMB_H;
-      const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
       const grab = () => {
-        const w = v.videoWidth, h = v.videoHeight, ar = THUMB_W / THUMB_H;
-        const sw = w / h > ar ? h * ar : w, sh = w / h > ar ? h : w / ar;
-        x.drawImage(v, (w - sw) / 2, (h - sh) / 2, sw, sh, 0, 0, THUMB_W, THUMB_H);
-        const s = detail(c);
-        if (s > best) { best = s; thumb = c.toDataURL('image/jpeg', 0.85); }
-        return s >= PLAIN;
+        const f = grabFrame(v);
+        if (f.score > best) { best = f.score; thumb = f.url(); }
+        return f.score >= PLAIN;
       };
       let ok = false;
       for (const t of times) {
@@ -364,7 +370,7 @@ async function repairThumbs() {
   if (repairing) return;
   repairing = true;
   try {
-    for (const v of videos.filter(v => v.thumb ? v.thumbVer !== THUMB_VER : (v.tries || 0) < MAX_THUMB_TRIES)) {
+    for (const v of videos.filter(v => v.thumbVer !== THUMB_VER || (!v.thumb && (v.tries || 0) < MAX_THUMB_TRIES))) {
       while (playing || importing || document.hidden) await sleep(1000);
       if (!videos.includes(v)) continue;
       const had = v.thumb ? await thumbScore(v.thumb) : -1;
@@ -372,8 +378,10 @@ async function repairThumbs() {
       const r = blob ? await makeThumb(blob) : { thumb: null, dur: 0 };
       if (r.score <= had) r.thumb = null; // 今より良くならなければ替えない
       if (!videos.includes(v)) continue; // 作っている間に削除された
-      if (r.thumb) { v.thumb = r.thumb; if (r.dur) v.dur = r.dur; } else if (!v.thumb) v.tries = (v.tries || 0) + 1;
-      if (had >= PLAIN || r.score >= 0) v.thumbVer = THUMB_VER; // 絵を取り出せなかったときは次の起動でまた試す
+      if (r.thumb) { v.thumb = r.thumb; if (r.dur) v.dur = r.dur; v.score = r.score; v.thumbVer = THUMB_VER; }
+      else if (v.thumb) { v.score = had; if (had >= PLAIN || r.score >= 0) v.thumbVer = THUMB_VER; } // 絵を取り出せなかったときは次の起動でまた試す
+      else if (playing) continue; // 動画が開かれて中断しただけなので、失敗に数えない
+      else { v.tries = (v.thumbVer === THUMB_VER ? v.tries || 0 : 0) + 1; v.thumbVer = THUMB_VER; }
       await withTx('readwrite', m => { m.put(v); });
       if (r.thumb) renderGrid();
     }
@@ -497,7 +505,7 @@ $('file').onchange = async e => {
       if (videos.some(v => v.name === f.name)) { skipped++; continue; } // 同じ名前は保存済みとして飛ばす
       const r = await makeThumb(f);
       setProgress((i + 0.5) / total, label);
-      const item = { id: Math.max(Date.now(), ...videos.map(v => v.id + 1)), name: f.name, thumb: r.thumb, thumbVer: THUMB_VER, dur: r.dur, addedAt: Date.now() };
+      const item = { id: Math.max(Date.now(), ...videos.map(v => v.id + 1)), name: f.name, thumb: r.thumb, score: r.score, thumbVer: THUMB_VER, dur: r.dur, addedAt: Date.now() };
       const res = await saveVideo(item, f);
       if (res === 'ok') { added++; videos.push(item); }
       else if (res === 'quota') { quota = total - i; break; } // 残りも入らないので打ち切る
@@ -532,9 +540,23 @@ function neighborIndex(dir) {
 // 実際に再生した長さが 5 秒（短い動画は全体の半分）に達したら1回と数える。早送りや飛ばした分は含めない
 const COUNT_SEC = 5;
 let watch = null; // { v: 対象の動画, sec: 再生した秒数, last: 直前の位置, done: 数え終えたか }
+/** サムネイルが無い、またはほぼ一色の動画は、再生中の画面から作る（裏で作れない動画でも、再生できれば必ず作れる） */
+function thumbFromPlayback() {
+  const v = watch.v, now = performance.now();
+  if ((v.thumb && !(v.score < PLAIN)) || video.currentTime < 1 || video.seeking || !video.videoWidth || casting() || now - (watch.grabAt || 0) < 1000) return;
+  watch.grabAt = now;
+  try {
+    const f = grabFrame(video);
+    if (!videos.includes(v) || (v.thumb && f.score <= v.score)) return;
+    v.thumb = f.url(); v.score = f.score; v.thumbVer = THUMB_VER;
+    if (duration) v.dur = duration;
+    withTx('readwrite', m => { m.put(v); }).catch(() => {});
+  } catch (e) {}
+}
 function trackPlay() {
   const t = video.currentTime;
   if (!watch) return;
+  thumbFromPlayback();
   const d = t - watch.last;
   // リピートで末尾から先頭に戻ったら、次の1回として数え直す
   if (video.loop && !seeking && t < 2 * speed && watch.last > duration - 2 * speed && d < 0) { watch.sec = 0; watch.done = false; }
