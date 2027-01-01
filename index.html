@@ -284,16 +284,22 @@ async function saveVideo(item, blob) {
 
 // ===== サムネイル =====
 const THUMB_W = 540, THUMB_H = 338, MAX_THUMB_TRIES = 4;
-/** ほぼ真っ黒な画像か。16×16 点の明るさの平均と最大で判定する */
-function isDark(canvas) {
-  const c = document.createElement('canvas'); c.width = c.height = 16;
-  const x = c.getContext('2d'); x.drawImage(canvas, 0, 0, 16, 16);
-  const d = x.getImageData(0, 0, 16, 16).data;
-  let sum = 0, max = 0;
-  for (let i = 0; i < d.length; i += 4) { const l = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000; sum += l; if (l > max) max = l; }
-  return sum / 256 < 16 && max < 48;
+const THUMB_VER = 2; // サムネイルの選び方の版。古い版で作ったものは起動時に一度だけ点検する
+const PLAIN = 20;    // 絵の変化がこれより小さければ、真っ黒・真っ白などほぼ一色とみなす
+/** 絵の変化の大きさ。32×32 点の色のばらつき（標準偏差）で測る。一色なら 0 に近い */
+function detail(img) {
+  const n = 32, c = document.createElement('canvas'); c.width = c.height = n;
+  const x = c.getContext('2d'); x.drawImage(img, 0, 0, n, n);
+  const d = x.getImageData(0, 0, n, n).data;
+  let out = 0;
+  for (let k = 0; k < 3; k++) {
+    let sum = 0, sq = 0;
+    for (let i = k; i < d.length; i += 4) { sum += d[i]; sq += d[i] * d[i]; }
+    const m = sum / (n * n); out = Math.max(out, Math.sqrt(Math.max(0, sq / (n * n) - m * m)));
+  }
+  return out;
 }
-/** 10%地点（最大3秒）のフレームを 1.6:1 に中央クロップする。暗ければ 10%・25%・50% 地点で取り直す */
+/** 10%地点（最大3秒）のフレームを 1.6:1 に中央クロップする。ほぼ一色なら別の場面を順に試し、どれも一色なら一番絵のあるものを使う */
 async function makeThumb(blob) {
   const v = document.createElement('video');
   v.muted = v.defaultMuted = true; v.playsInline = true; v.preload = 'auto';
@@ -308,7 +314,7 @@ async function makeThumb(blob) {
     const t = setTimeout(no, ms);
     v.addEventListener(ev, yes); v.addEventListener('error', no);
   });
-  let thumb = null, dur = 0;
+  let thumb = null, dur = 0, best = -1;
   try {
     const loaded = once('loadeddata', 10000);
     v.src = url; v.load();
@@ -317,38 +323,57 @@ async function makeThumb(blob) {
       // iOS は一度再生しないとフレームを取り出せないため、消音で動かして起こす
       await Promise.race([v.play().catch(() => {}), sleep(1500)]);
       v.pause();
-      const times = dur > 0 ? [...new Set([Math.min(3, dur / 10), dur / 10, dur / 4, dur / 2])] : [0.1];
+      const times = dur > 0 ? [...new Set([Math.min(3, dur / 10), ...[.1, .25, .5, .35, .65, .8, .18].map(k => dur * k)])] : [0.1];
       const c = document.createElement('canvas'); c.width = THUMB_W; c.height = THUMB_H;
       const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+      const grab = () => {
+        const w = v.videoWidth, h = v.videoHeight, ar = THUMB_W / THUMB_H;
+        const sw = w / h > ar ? h * ar : w, sh = w / h > ar ? h : w / ar;
+        x.drawImage(v, (w - sw) / 2, (h - sh) / 2, sw, sh, 0, 0, THUMB_W, THUMB_H);
+        const s = detail(c);
+        if (s > best) { best = s; thumb = c.toDataURL('image/jpeg', 0.85); }
+        return s >= PLAIN;
+      };
+      let ok = false;
       for (const t of times) {
         const seeked = once('seeked', 4000);
         v.currentTime = t;
         await seeked; await sleep(60); // シーク直後は前のフレームが残ることがあるので少し待つ
-        const w = v.videoWidth, h = v.videoHeight, ar = THUMB_W / THUMB_H;
-        const sw = w / h > ar ? h * ar : w, sh = w / h > ar ? h : w / ar;
-        x.drawImage(v, (w - sw) / 2, (h - sh) / 2, sw, sh, 0, 0, THUMB_W, THUMB_H);
-        thumb = c.toDataURL('image/jpeg', 0.85);
-        if (!isDark(c)) break;
+        if (ok = grab()) break;
+      }
+      if (!ok) { // 止めたままだと iOS が絵を渡さないことがあるので、少し再生しながらもう一度試す
+        const seeked = once('seeked', 4000);
+        v.currentTime = dur / 4; await seeked;
+        await Promise.race([v.play().catch(() => {}), sleep(1500)]);
+        for (let i = 0; i < 5 && !grab(); i++) await sleep(300);
+        v.pause();
       }
     }
   } catch (e) {}
   v.removeAttribute('src'); try { v.load(); } catch (e) {}
   v.remove(); URL.revokeObjectURL(url);
-  return { thumb, dur };
+  return { thumb, dur, score: best };
+}
+/** 保存済みのサムネイルがほぼ一色か。読めないときは作り直す */
+async function thumbScore(src) {
+  try { const im = new Image(); im.src = src; await im.decode(); return detail(im); } catch (e) { return -1; }
 }
 let repairing = false;
-/** サムネイルの無い動画を裏で作り直す。同時に動画を開くと再生の邪魔になるので、一覧画面にいる間だけ行う */
+/** サムネイルの無い動画と、古い版で作ったほぼ一色のサムネイルを裏で作り直す。同時に動画を開くと再生の邪魔になるので、一覧画面にいる間だけ行う */
 async function repairThumbs() {
   if (repairing) return;
   repairing = true;
   try {
-    for (const v of videos.filter(v => !v.thumb && (v.tries || 0) < MAX_THUMB_TRIES)) {
+    for (const v of videos.filter(v => v.thumb ? v.thumbVer !== THUMB_VER : (v.tries || 0) < MAX_THUMB_TRIES)) {
       while (playing || importing || document.hidden) await sleep(1000);
       if (!videos.includes(v)) continue;
-      const blob = await getBlob(v.id);
+      const had = v.thumb ? await thumbScore(v.thumb) : -1;
+      const blob = had < PLAIN ? await getBlob(v.id) : null;
       const r = blob ? await makeThumb(blob) : { thumb: null, dur: 0 };
+      if (r.score <= had) r.thumb = null; // 今より良くならなければ替えない
       if (!videos.includes(v)) continue; // 作っている間に削除された
-      if (r.thumb) { v.thumb = r.thumb; if (r.dur) v.dur = r.dur; } else v.tries = (v.tries || 0) + 1;
+      if (r.thumb) { v.thumb = r.thumb; if (r.dur) v.dur = r.dur; } else if (!v.thumb) v.tries = (v.tries || 0) + 1;
+      if (had >= PLAIN || r.score >= 0) v.thumbVer = THUMB_VER; // 絵を取り出せなかったときは次の起動でまた試す
       await withTx('readwrite', m => { m.put(v); });
       if (r.thumb) renderGrid();
     }
@@ -472,7 +497,7 @@ $('file').onchange = async e => {
       if (videos.some(v => v.name === f.name)) { skipped++; continue; } // 同じ名前は保存済みとして飛ばす
       const r = await makeThumb(f);
       setProgress((i + 0.5) / total, label);
-      const item = { id: Math.max(Date.now(), ...videos.map(v => v.id + 1)), name: f.name, thumb: r.thumb, dur: r.dur, addedAt: Date.now() };
+      const item = { id: Math.max(Date.now(), ...videos.map(v => v.id + 1)), name: f.name, thumb: r.thumb, thumbVer: THUMB_VER, dur: r.dur, addedAt: Date.now() };
       const res = await saveVideo(item, f);
       if (res === 'ok') { added++; videos.push(item); }
       else if (res === 'quota') { quota = total - i; break; } // 残りも入らないので打ち切る
