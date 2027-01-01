@@ -7,6 +7,8 @@ on:
       - 'index.html'
       - 'manifest.json'
       - 'sw.js'
+      - 'icon-*.png'
+      - '.github/workflows/update-sw.yml'
 
 jobs:
   update-sw:
