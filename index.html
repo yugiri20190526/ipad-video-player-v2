@@ -175,7 +175,7 @@
 </div>
 
 <div id="player" hidden>
-  <video id="video" playsinline webkit-playsinline preload="auto"></video>
+  <video id="video" disableremoteplayback x-webkit-airplay="deny" playsinline webkit-playsinline preload="auto"></video>
   <canvas id="reverse" hidden></canvas>
   <div id="neighbor"></div>
   <div class="arrow" id="arrowL">‹</div><div class="arrow" id="arrowR">›</div>
@@ -222,7 +222,6 @@ const ICON = {
   next: 'M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z',
   repeatOne: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-4-2V9h-1l-2 1v1h1.5v4H13z',
   cast: 'M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11z',
-  castOn: 'M1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm18-7H5v1.63c3.96 1.28 7.09 4.41 8.37 8.37H19V7zM1 10v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11zm20-7H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z',
   lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z',
   unlock: 'M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h1.9c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z',
 };
@@ -403,7 +402,6 @@ let repeatOne = pref.get('repeatOne', true); // true = 同じ動画をリピー�
 let loopMode = pref.get('loopMode', true);   // プレイリスト周回
 let locked = pref.get('locked', false);      // 読み込み直しが起きてもロックが外れないよう保存する
 const hasVideo = () => currentIdx >= 0;
-const casting = () => !!video.webkitCurrentPlaybackTargetIsWireless;
 
 function toast(msg) {
   const t = $('toast'); t.textContent = msg; t.classList.add('show');
@@ -548,7 +546,7 @@ let watch = null; // { v: 対象の動画, sec: 再生した秒数, last: 直前
 /** サムネイルが無い、またはほぼ一色の動画は、再生中の画面から作る（裏で作れない動画でも、再生できれば必ず作れる） */
 function thumbFromPlayback() {
   const v = watch.v, now = performance.now();
-  if ((v.thumb && !(v.score < PLAIN)) || video.currentTime < 1 || video.seeking || !video.videoWidth || casting() || now - (watch.grabAt || 0) < 1000) return;
+  if ((v.thumb && !(v.score < PLAIN)) || video.currentTime < 1 || video.seeking || !video.videoWidth || now - (watch.grabAt || 0) < 1000) return;
   watch.grabAt = now;
   try {
     const f = grabFrame(video);
@@ -977,7 +975,7 @@ function startReverse(at) {
   let told = 0;
   const begin = blob => {
     if (!mine()) return;
-    if (!blob || casting()) return stepBack(mine); // テレビへ送れるのは動画そのものだけなので、動画の位置を動かす方法にする
+    if (!blob) return stepBack(mine);
     reverser = createReverser({
       blob, from: at, dur, canvas: revCanvas,
       onFrame: () => { revCanvas.hidden = false; const t = performance.now(); if (!seeking && mine() && t - told > 200) { told = t; showPos(reverser.pos); } },
@@ -1161,22 +1159,18 @@ for (const b of document.querySelectorAll('.lockBtn')) onPress(b,
   () => { if (locked) { setLocked(false); toast('ロックを解除しました'); } else lockApp(); });
 
 // ===== 画面のキャスト =====
-// 画面全体はコントロールセンターの「画面ミラーリング」で映す（アプリからは開けない）。
-// 動画だけを送る AirPlay は Safari の接続先選択を呼び出せる
-function syncCast() {
-  for (const b of document.querySelectorAll('.castBtn')) { setIcon(b, casting() ? ICON.castOn : ICON.cast); b.classList.toggle('on', casting()); }
+// コントロールセンターの「画面ミラーリング」で映す（アプリからは開けないので、手順を案内する）。
+// 動画だけを送る AirPlay は使わない。テレビが動画の置き場所へ取りに行く方式なので、iPad の中にしかない動画は映らない。
+// ミラーリング中に自動でその方式へ切り替わって黒い画面になるのを防ぐため、video 要素でも禁止している
+for (const b of document.querySelectorAll('.castBtn')) {
+  setIcon(b, ICON.cast);
+  b.onclick = () => {
+    if (locked) return toast('ロック中はキャストの操作はできません。先にロックを解除してください');
+    ask({ title: '画面のキャスト',
+      text: 'iPad の画面をそのままテレビに映します。\n1. 画面の右上の角から下へスライドして、コントロールセンターを開く\n2. 「画面ミラーリング」（四角が2つ重なったマーク）を押して、テレビを選ぶ\n3. このアプリに戻って、動画を再生する\n\n解除も同じ場所の「ミラーリングを停止」から行えます。',
+      buttons: [{ label: '閉じる' }] });
+  };
 }
-video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', syncCast);
-const showPicker = () => { try { video.webkitShowPlaybackTargetPicker(); } catch (e) { toast('接続先を開けませんでした'); } };
-for (const b of document.querySelectorAll('.castBtn')) b.onclick = () => {
-  if (locked) return toast('ロック中はキャストの操作はできません。先にロックを解除してください');
-  const canPick = !!video.webkitShowPlaybackTargetPicker && hasVideo();
-  if (casting()) return ask({ title: '画面のキャスト', text: '動画をテレビに映しています。\n解除するには、次の画面で「iPad」を選んでください。',
-    buttons: [{ label: '閉じる' }, { label: 'キャストを解除', danger: true, run: showPicker }] });
-  ask({ title: '画面のキャスト',
-    text: 'iPad の画面をテレビに映します。\n1. 画面の右上の角から下へスライドして、コントロールセンターを開く\n2. 「画面ミラーリング」を押して、テレビを選ぶ\n\n解除も同じ場所の「ミラーリングを停止」から行えます。',
-    buttons: [{ label: '閉じる' }, ...(canPick ? [{ label: '動画だけを送る（AirPlay）', run: showPicker }] : [])] });
-};
 
 // ===== 動画上の操作 =====
 // タップ=操作部の表示／再生・一時停止、ダブルタップ=左半分で10秒戻る・右半分で10秒進む、
@@ -1364,7 +1358,7 @@ document.addEventListener('visibilitychange', () => {
   const v = videos[currentIdx];
   pref.set('lastId', v ? v.id : null);
   if (reversing) stopReverse();
-  if (!casting()) video.pause(); // テレビに送っている間は止めない
+  video.pause();
 });
 // 読み込み直し（新しい版への更新）のときだけ、見ていた画面と位置に戻す
 const RESUME = PREF + 'resume';
@@ -1386,7 +1380,7 @@ if ('serviceWorker' in navigator) {
 // 保存した動画を iPadOS が空き容量のために自動で消さないよう求める（断られても動作は同じ）
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
-syncPlayIcon(); syncModes(); syncLock(); syncCast();
+syncPlayIcon(); syncModes(); syncLock();
 // 今動いている版のビルドIDを一覧の右下に出す（値は CI が書き込む）
 $('ver').textContent = document.querySelector('meta[name="build"]')?.content || '不明';
 (async () => {
