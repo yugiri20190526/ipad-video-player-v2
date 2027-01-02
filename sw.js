@@ -1,5 +1,5 @@
 const PREFIX = 'video-player-v2-';
-const CACHE = 'video-player-v2-20270103-002406'; // CIが置換: index.html の build と同一
+const CACHE = 'video-player-v2-20270103-014854'; // CIが置換: index.html の build と同一
 const BASE = self.registration.scope;
 const PAGE = BASE + 'index.html';
 const ASSETS = [BASE, PAGE, BASE + 'manifest.json', BASE + 'icon-192.png', BASE + 'icon-512.png'];
