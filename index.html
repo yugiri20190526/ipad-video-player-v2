@@ -90,6 +90,9 @@
   /* ===== 再生画面 ===== */
   #player { background: #000; color: #fff; overflow: hidden; }
   #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; will-change: transform; }
+  /* 逆再生の映像。最初のコマが出るまでは隠しておき、下の動画をそのまま見せる */
+  #reverse { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; will-change: transform; }
+  #revBtn.flip svg { transform: scaleX(-1); }
   #neighbor { position: absolute; inset: 0; background: #000 no-repeat center / contain; visibility: hidden; will-change: transform; }
   #touch { position: absolute; inset: 0; touch-action: none; }
   .arrow { position: absolute; top: 50%; transform: translateY(-50%); font-size: 28px; opacity: .25; pointer-events: none; }
@@ -121,12 +124,12 @@
   #seek::before { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 3px; margin-top: -1.5px; border-radius: 2px;
     background: linear-gradient(to right, var(--accent) calc(var(--p) * 100%), rgba(255,255,255,.4) calc(var(--p) * 100%)); }
   #seek::after { content: ''; position: absolute; top: 50%; left: calc(var(--p) * (100% - 18px)); width: 18px; height: 18px; margin-top: -9px; border-radius: 50%; background: var(--accent); }
-  .btnRow { position: relative; height: 64px; display: flex; align-items: center; justify-content: center; gap: 36px; }
+  .btnRow { position: relative; height: 64px; display: flex; align-items: center; justify-content: center; gap: 24px; }
   .btnRow > .icon.main { width: 64px; height: 64px; }
   .modes { position: absolute; right: 0; display: flex; gap: 4px; }
   .modes .icon { color: var(--accent); } .modes .icon.off { color: rgba(255,255,255,.4); }
   @media (max-width: 600px) { /* 幅が狭いときは左右の端に分ける */
-    .btnRow { gap: 24px; } .modes { left: 0; justify-content: space-between; pointer-events: none; } .modes .icon { pointer-events: auto; }
+    .btnRow { gap: 6px; } .btnRow > .icon.main { width: 56px; height: 56px; } .modes { left: 0; justify-content: space-between; pointer-events: none; } .modes .icon { pointer-events: auto; }
   }
 
   /* ===== 通知・ダイアログ・取り込み中 ===== */
@@ -173,6 +176,7 @@
 
 <div id="player" hidden>
   <video id="video" playsinline webkit-playsinline preload="auto"></video>
+  <canvas id="reverse" hidden></canvas>
   <div id="neighbor"></div>
   <div class="arrow" id="arrowL">‹</div><div class="arrow" id="arrowR">›</div>
   <div class="hint" id="speedHint" hidden></div><div class="hint" id="seekHint" hidden></div>
@@ -195,6 +199,7 @@
     </div>
     <div class="btnRow">
       <button class="icon" id="prevBtn" aria-label="前の動画"><svg width="36" height="36" viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+      <button class="icon main flip" id="revBtn" aria-label="逆再生・一時停止"><svg width="52" height="52" viewBox="0 0 24 24"><path/></svg></button>
       <button class="icon main" id="playBtn" aria-label="再生・一時停止"><svg width="52" height="52" viewBox="0 0 24 24"><path/></svg></button>
       <button class="icon" id="nextBtn" aria-label="次の動画"><svg width="36" height="36" viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
       <div class="modes">
@@ -573,6 +578,7 @@ let playSeq = 0;
 async function play(idx, startAt = 0, autoplay = true, preload = null) {
   const v = videos[idx];
   if (!v) return;
+  stopReverse(false); revCanvas.hidden = true; revAfterSeek = false;
   const seq = ++playSeq;
   currentIdx = idx; duration = v.dur || 0; resetZoom();
   watch = null; // 読み込みが終わるまでは前の動画の時刻が届くので数えない
@@ -596,11 +602,12 @@ async function play(idx, startAt = 0, autoplay = true, preload = null) {
   if (autoplay) video.play().catch(() => {}); // 始められなければ一時停止のまま（操作部が出ている）
 }
 function stopVideo() {
+  stopReverse(false); revCanvas.hidden = true;
   playSeq++; currentIdx = -1; duration = 0; watch = null;
   video.pause(); video.removeAttribute('src'); video.load();
   if (objectURL) { URL.revokeObjectURL(objectURL); objectURL = null; }
 }
-const togglePlay = () => { if (hasVideo()) video.paused ? video.play().catch(() => {}) : video.pause(); };
+const togglePlay = () => { if (reversing) return stopReverse(); if (hasVideo()) video.paused ? video.play().catch(() => {}) : video.pause(); };
 const move = dir => { const i = neighborIndex(dir); if (i >= 0) play(i); };
 
 function openPlayer(idx) {
@@ -609,12 +616,419 @@ function openPlayer(idx) {
   showControls(false); // 再生を始めたら操作部は隠し、タップで出す
 }
 function closePlayer() {
-  video.pause(); playing = false;
+  playing = false; stopReverse(); video.pause();
   player.hidden = true; $('list').hidden = false;
   renderGrid();
   // 直前に見ていた動画が見えていなければそこまで送る
   const t = $('grid').children[currentIdx];
   if (t) t.scrollIntoView({ block: 'nearest' });
+}
+
+// ===== 逆再生 =====
+// ブラウザーには逆再生が無いので、Android 版と同じ方法で作る。今の位置より少し前からの区間をまとめて読み、
+// 縮めたコマを貯めて逆順に表示する。音は区間ごとに読んで逆順に並べて鳴らす。
+// 動画の中身を直接読めないとき（MP4 / MOV 以外、古い iPadOS など）は、1コマずつ戻る方法に切り替える（音なし）
+const REV_SIDE = 1024, REV_BYTES = 160e6, AUDIO_SEC = 1, AUDIO_FADE = .01;
+
+/** MP4 の目次（moov）を読み、映像と音の各サンプルの場所と時刻を返す */
+async function readMp4(blob) {
+  const view = async (a, b) => new DataView(await blob.slice(a, b).arrayBuffer());
+  const tag = (d, p) => String.fromCharCode(d.getUint8(p), d.getUint8(p + 1), d.getUint8(p + 2), d.getUint8(p + 3));
+  let moov = null;
+  for (let p = 0; p + 8 <= blob.size;) {
+    const h = await view(p, p + 16);
+    let size = h.getUint32(0), head = 8;
+    if (size === 1) { size = Number(h.getBigUint64(8)); head = 16; } else if (size === 0) size = blob.size - p;
+    if (size < head) break;
+    if (tag(h, 4) === 'moov') { moov = await view(p + head, p + size); break; }
+    p += size;
+  }
+  if (!moov) throw new Error('目次がありません');
+  const d = moov;
+  const kids = (s, e) => {
+    const out = [];
+    for (let p = s; p + 8 <= e;) {
+      let size = d.getUint32(p), head = 8;
+      if (size === 1) { size = Number(d.getBigUint64(p + 8)); head = 16; } else if (size === 0) size = e - p;
+      if (size < head || p + size > e) break;
+      out.push({ t: tag(d, p + 4), s: p + head, e: p + size }); p += size;
+    }
+    return out;
+  };
+  const sub = (b, ...path) => { for (const t of path) { b = b && kids(b.s, b.e).find(x => x.t === t); } return b; };
+  const root = { s: 0, e: d.byteLength }, top = kids(0, d.byteLength);
+  if (top.some(b => b.t === 'mvex')) throw new Error('分割形式の MP4 です');
+  const mvhd = sub(root, 'mvhd'), movieTs = d.getUint32(mvhd.s + (d.getUint8(mvhd.s) ? 20 : 12));
+  const out = {};
+  for (const trak of top.filter(b => b.t === 'trak')) {
+    const hdlr = sub(trak, 'mdia', 'hdlr'), stbl = sub(trak, 'mdia', 'minf', 'stbl'), mdhd = sub(trak, 'mdia', 'mdhd');
+    const kind = hdlr && { vide: 'video', soun: 'audio' }[tag(d, hdlr.s + 8)];
+    if (!kind || out[kind] || !stbl) continue;
+    const ts = d.getUint32(mdhd.s + (d.getUint8(mdhd.s) ? 20 : 12));
+    const box = Object.fromEntries(kids(stbl.s, stbl.e).map(b => [b.t, b]));
+    const n = d.getUint32(box.stsz.s + 8), fixed = d.getUint32(box.stsz.s + 4);
+    if (!n) continue;
+    const size = new Uint32Array(n), off = new Float64Array(n), pts = new Float64Array(n);
+    for (let i = 0; i < n; i++) size[i] = fixed || d.getUint32(box.stsz.s + 12 + i * 4);
+    // 各サンプルのファイル内の位置
+    const co = box.stco || box.co64, big = !box.stco, chunks = d.getUint32(co.s + 4), runs = d.getUint32(box.stsc.s + 4);
+    for (let r = 0, i = 0; r < runs; r++) {
+      const q = box.stsc.s + 8 + r * 12, per = d.getUint32(q + 4), last = r + 1 < runs ? d.getUint32(q + 12) - 1 : chunks;
+      for (let c = d.getUint32(q) - 1; c < last && i < n; c++) {
+        let p = big ? Number(d.getBigUint64(co.s + 8 + c * 8)) : d.getUint32(co.s + 8 + c * 4);
+        for (let k = 0; k < per && i < n; k++) { off[i] = p; p += size[i++]; }
+      }
+    }
+    // 表示時刻。編集リスト（先頭の切り落とし・遅れ）も反映して、再生画面の時刻と合わせる
+    let shift = 0;
+    const elst = sub(trak, 'edts', 'elst');
+    if (elst) {
+      const v1 = d.getUint8(elst.s), cnt = d.getUint32(elst.s + 4);
+      for (let i = 0; i < cnt; i++) {
+        const q = elst.s + 8 + i * (v1 ? 20 : 12);
+        const len = v1 ? Number(d.getBigUint64(q)) : d.getUint32(q), at = v1 ? Number(d.getBigInt64(q + 8)) : d.getInt32(q + 4);
+        if (at >= 0) { shift -= at / ts; break; }
+        shift += len / movieTs;
+      }
+    }
+    for (let r = 0, i = 0, t = 0, c = d.getUint32(box.stts.s + 4); r < c; r++) {
+      const k = d.getUint32(box.stts.s + 8 + r * 8), dt = d.getUint32(box.stts.s + 12 + r * 8);
+      for (let j = 0; j < k && i < n; j++, t += dt) pts[i++] = t;
+    }
+    if (box.ctts) for (let r = 0, i = 0, c = d.getUint32(box.ctts.s + 4); r < c; r++) {
+      const k = d.getUint32(box.ctts.s + 8 + r * 8), o = d.getInt32(box.ctts.s + 12 + r * 8);
+      for (let j = 0; j < k && i < n; j++) pts[i++] += o;
+    }
+    for (let i = 0; i < n; i++) pts[i] = pts[i] / ts + shift;
+    const entry = kids(box.stsd.s + 8, box.stsd.e)[0], tr = { n, size, off, pts, type: entry.t };
+    if (kind === 'video') {
+      const inner = kids(entry.s + 78, entry.e), c = inner.find(b => b.t === 'avcC' || b.t === 'hvcC');
+      if (!c) throw new Error('対応していない映像の形式です');
+      const b = new Uint8Array(d.buffer, d.byteOffset + c.s, c.e - c.s), hex = x => x.toString(16).padStart(2, '0');
+      tr.description = b.slice();
+      if (c.t === 'avcC') tr.codec = 'avc1.' + hex(b[1]) + hex(b[2]) + hex(b[3]);
+      else {
+        let compat = 0; // 互換フラグはビットの並びを逆にして書く決まり
+        for (let i = 0, v = d.getUint32(c.s + 2); i < 32; i++) compat = (compat << 1 | (v >>> i & 1)) >>> 0;
+        const cons = [...b.slice(6, 12)]; while (cons.length && !cons[cons.length - 1]) cons.pop();
+        tr.codec = [entry.t, ['', 'A', 'B', 'C'][b[1] >> 6] + (b[1] & 31), compat.toString(16), (b[1] & 32 ? 'H' : 'L') + b[12], ...cons.map(x => x.toString(16))].join('.');
+      }
+      tr.sync = box.stss ? Array.from({ length: d.getUint32(box.stss.s + 4) }, (_, i) => d.getUint32(box.stss.s + 8 + i * 4) - 1) : Array.from({ length: n }, (_, i) => i);
+      tr.order = Uint32Array.from({ length: n }, (_, i) => i).sort((a, b) => pts[a] - pts[b]);
+      const tkhd = sub(trak, 'tkhd'), m = tkhd.s + (d.getUint8(tkhd.s) ? 52 : 40); // 撮影時の向き（回転行列）
+      tr.rotate = (Math.round(Math.atan2(d.getInt32(m + 4), d.getInt32(m)) / Math.PI * 2) + 4) % 4;
+    } else if (entry.t === 'mp4a') {
+      const ver = d.getUint16(entry.s + 8), inner = kids(entry.s + 28 + (ver === 1 ? 16 : ver === 2 ? 36 : 0), entry.e);
+      const wave = inner.find(b => b.t === 'wave'), esds = inner.find(b => b.t === 'esds') || (wave && sub(wave, 'esds'));
+      if (!esds) continue;
+      let p = esds.s + 4;
+      const desc = () => { const t = d.getUint8(p++); let l = 0, c; do { c = d.getUint8(p++); l = l << 7 | c & 127; } while (c & 128); return { t, l }; };
+      desc(); const f = d.getUint8(p + 2); p += 3 + (f & 128 ? 2 : 0); if (f & 64) p += 1 + d.getUint8(p); if (f & 32) p += 2;
+      desc(); const type = d.getUint8(p); p += 13;
+      if (type === 0x69 || type === 0x6b) tr.head = () => null; // MP3 はそのままつなげて読める
+      else {
+        desc();
+        const b0 = d.getUint8(p), b1 = d.getUint8(p + 1), aot = b0 >> 3, freq = (b0 & 7) << 1 | b1 >> 7, ch = b1 >> 3 & 15;
+        if (freq > 12 || !ch || ch > 7) continue;
+        const prof = aot >= 1 && aot <= 4 ? aot - 1 : 1;
+        // AAC の各サンプルに見出し（ADTS）を付けると、単独の音声ファイルとして読める
+        tr.head = len => { len += 7; return [255, 241, prof << 6 | freq << 2 | ch >> 2, (ch & 3) << 6 | len >> 11, len >> 3 & 255, (len & 7) << 5 | 31, 252]; };
+      }
+    } else continue;
+    // 続けて同じあたりを読むので、直前に読んだ範囲を取っておく
+    let cache = null;
+    tr.read = async (i, j) => {
+      let a = Infinity, b = 0;
+      for (let k = i; k <= j; k++) { a = Math.min(a, off[k]); b = Math.max(b, off[k] + size[k]); }
+      if (!cache || a < cache.a || b > cache.b) cache = { a, b, buf: await blob.slice(a, b).arrayBuffer() };
+      const c = cache;
+      return k => new Uint8Array(c.buf, off[k] - c.a, size[k]);
+    };
+    out[kind] = tr;
+  }
+  if (!out.video) throw new Error('映像がありません');
+  return out;
+}
+
+/** 音の高さを変えずに長さだけ変える。短い区間を、波形が似ている位置を探しながら重ねていく（WSOLA） */
+function stretch(src, outLen, speed, sr) {
+  const hop = Math.round(sr * .015), win = hop * 2, find = Math.round(sr * .01), L = src[0].length;
+  const out = src.map(() => new Float32Array(outLen)), w = Float32Array.from({ length: win }, (_, i) => .5 - .5 * Math.cos(Math.PI * i / hop));
+  const x = src[0];
+  let prev = 0;
+  for (let k = 0; k * hop < outLen; k++) {
+    let at = Math.round(k * hop * speed);
+    if (k) {
+      const want = prev + hop; let best = -Infinity, pick = at;
+      for (let o = -find; o <= find; o += 4) {
+        const p = at + o; if (p < 0) continue;
+        let s = 0; for (let i = 0; i < hop; i += 4) s += (x[p + i] || 0) * (x[want + i] || 0);
+        if (s > best) { best = s; pick = p; }
+      }
+      at = pick;
+    }
+    prev = at;
+    for (let c = 0; c < src.length; c++) for (let i = 0, q = k * hop; i < win && q < outLen; i++, q++) if (at + i < L) out[c][q] += src[c][at + i] * (k || i >= hop ? w[i] : 1);
+  }
+  return out;
+}
+
+let actx = null; // 逆再生の音を出す係。画面に触れたときでないと作れないので、◀を押したときに作る
+function openAudio() {
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback'; // 消音モードでも動画と同じように鳴らす
+    actx = actx || new AudioContext();
+    if (actx.state !== 'running') actx.resume().catch(() => {});
+  } catch (e) { actx = null; }
+}
+
+/**
+ * 逆再生の本体。時刻は「通しの時刻」：リピートで最後へ回るたびに動画の長さを引き、ずっと減り続ける値で扱う。
+ * 映像も音も同じ時計に合わせて出す
+ */
+function createReverser({ blob, from, dur, canvas, onFrame, onEnd, onError }) {
+  let alive = true, decoder = null, raf = 0, base = null, shown = null, failed = null;
+  const ready = [], made = [], out = canvas.getContext('2d', { alpha: false });
+  const self = { pos: from, halt };
+  const useAudio = () => actx && actx.state === 'running';
+  let audioClock = false;
+  const clock = () => audioClock ? actx.currentTime : performance.now() / 1000;
+  const mediaNow = () => base.m - (clock() - base.t) * base.s;
+
+  function halt() {
+    alive = false; cancelAnimationFrame(raf); sound.stop();
+    try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch (e) {}
+    for (const c of made) c.width = c.height = 0; // 大きな画像用のメモリーをすぐ返す
+  }
+  const fail = e => { if (!alive) return; console.warn('逆再生できません', e); halt(); onError(); };
+
+  // --- 音 ---
+  const sound = {
+    track: null, gen: 0, nodes: new Set(),
+    stop() { this.gen++; for (const n of this.nodes) try { n.stop(); } catch (e) {} this.nodes.clear(); },
+    /** 通しの時刻 u から、後ろ向きに鳴らし続ける */
+    async start(u) {
+      const gen = ++this.gen, b = base, go = () => alive && gen === this.gen;
+      if (!this.track || !audioClock) return;
+      let p = ((u % dur) + dur) % dur || dur; // ファイル内の位置
+      try {
+        while (go()) {
+          const when = b.t + (b.m - u) / b.s;
+          if (when - clock() > 1.5) { await sleep(80); continue; }
+          const len = Math.min(p, AUDIO_SEC * Math.max(1, b.s)), buf = await this.chunk(p - len, p, b.s);
+          if (!go()) return;
+          if (buf) {
+            const n = actx.createBufferSource(), late = Math.max(0, clock() + .005 - when);
+            n.buffer = buf; n.connect(actx.destination);
+            if (late < buf.duration) { n.start(when + late, late); this.nodes.add(n); n.onended = () => this.nodes.delete(n); }
+          }
+          u -= len; p -= len;
+          if (p <= 1e-6) { if (!repeatOne) return; p = dur; }
+        }
+      } catch (e) { console.warn('逆再生の音を出せません', e); this.track = null; }
+    },
+    /** a〜b 秒の音を読み、逆順に並べる。つなぎ目は少し重ねて滑らかにする */
+    async chunk(a, b, speed) {
+      const t = this.track, ext = AUDIO_FADE * speed;
+      let i = 0, j = t.n; // a より後で最初のサンプルを探す
+      while (i < j) { const m = i + j >> 1; if (t.pts[m] < a - ext) i = m + 1; else j = m; }
+      i = Math.max(0, i - 5); j = i; // 読み始めは音が乱れるので、手前から読んで捨てる
+      while (j < t.n - 1 && t.pts[j] < b) j++;
+      if (t.pts[j] < a - ext && j === t.n - 1 && t.pts[j] + .1 < a) return null; // 音が映像より短い
+      const get = await t.read(i, j), parts = [];
+      for (let k = i; k <= j; k++) { const h = t.head(t.size[k]); if (h) parts.push(new Uint8Array(h)); parts.push(get(k)); }
+      const pcm = await actx.decodeAudioData(await new Blob(parts).arrayBuffer()), sr = pcm.sampleRate;
+      const step = j > i ? (t.pts[j] - t.pts[i]) / (j - i) : 0, want = step * (j - i + 1);
+      const t0 = t.pts[i] + Math.max(0, want - pcm.duration); // 先頭を切り落として返すブラウザーがある
+      const n = Math.round((b - a + ext) * sr), end = Math.round((b - t0) * sr);
+      let ch = Array.from({ length: Math.min(2, pcm.numberOfChannels) }, (_, c) => {
+        const s = pcm.getChannelData(c), r = new Float32Array(n);
+        for (let k = 0; k < n; k++) r[k] = s[end - 1 - k] || 0;
+        return r;
+      });
+      const m = Math.round(((b - a) / speed + AUDIO_FADE) * sr), f = Math.round(AUDIO_FADE * sr);
+      if (Math.abs(speed - 1) > .01) ch = stretch(ch, m, speed, sr);
+      const res = actx.createBuffer(ch.length, m, sr);
+      ch.forEach((s, c) => {
+        for (let k = 0; k < f; k++) { s[k] *= k / f; if (m - 1 - k < s.length) s[m - 1 - k] *= k / f; }
+        res.copyToChannel(s.subarray(0, m), c);
+      });
+      return res;
+    },
+  };
+
+  // --- 映像 ---
+  let lap = 0, lapFrames = 0, limit = from + 1e-3, drained = false;
+  const canWrap = () => repeatOne && dur > 0 && (lap === 0 || lapFrames > 0);
+
+  async function load() {
+    if (typeof VideoDecoder === 'undefined') throw new Error('映像を直接読めない環境です');
+    const mp4 = await readMp4(blob), v = mp4.video;
+    if (!alive) return;
+    sound.track = mp4.audio || null;
+    const cfg = { codec: v.codec, description: v.description };
+    if (!(await VideoDecoder.isConfigSupported(cfg)).supported) throw new Error('対応していない映像の形式です ' + v.codec);
+    for (let i = 0; i < 10 && actx && !useAudio(); i++) await sleep(50);
+    audioClock = !!(sound.track && useAudio());
+    if (!alive) return;
+
+    const vw = video.videoWidth, vh = video.videoHeight, k = Math.min(1, REV_SIDE / Math.max(vw, vh));
+    const w = Math.max(2, Math.round(vw * k)), h = Math.max(2, Math.round(vh * k));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; } // 同じ大きさなら、前のコマを残してちらつきを防ぐ
+    const half = Math.floor(Math.max(16, Math.min(160, REV_BYTES / (w * h * 4))) / 2); // 表示用と先読み用で半分ずつ
+    const free = [];
+    for (let i = 0; i < half * 2; i++) { const c = document.createElement('canvas'); c.width = w; c.height = h; made.push(c); free.push(c); }
+    self.free = free;
+
+    let picks = null, got = null;
+    decoder = new VideoDecoder({
+      output: f => {
+        const c = alive && picks && picks.has(f.timestamp) && free.pop();
+        if (c) {
+          const x = c.getContext('2d', { alpha: false }), turned = v.rotate % 2;
+          x.setTransform(1, 0, 0, 1, w / 2, h / 2); x.rotate(v.rotate * Math.PI / 2);
+          const fw = turned ? h : w, fh = turned ? w : h;
+          x.drawImage(f, -fw / 2, -fh / 2, fw, fh);
+          got.push({ c, u: picks.get(f.timestamp) - lap * dur, lap }); picks.delete(f.timestamp);
+        }
+        f.close();
+      },
+      error: e => { failed = e; },
+    });
+    decoder.configure(cfg);
+    raf = requestAnimationFrame(tick);
+
+    while (alive) {
+      if (failed) throw failed;
+      if (free.length < half) { await sleep(8); continue; }
+      if (drained) {
+        if (!canWrap()) { await sleep(20); continue; }
+        lap++; lapFrames = 0; limit = dur + 1e-3; drained = false;
+      }
+      // 画面に出すのは毎秒30コマ程度で足りるので、速いときは間引いて読む
+      const gap = .025 * Math.max(1, speed), list = [];
+      let j = 0, hi = v.n;
+      while (j < hi) { const m = j + hi >> 1; if (v.pts[v.order[m]] < limit) j = m + 1; else hi = m; }
+      for (j--; j >= 0 && list.length < half; j--) {
+        const i = v.order[j];
+        if (v.pts[i] < -1e-3) break;
+        if (!list.length || v.pts[list[list.length - 1]] - v.pts[i] >= gap) list.push(i);
+      }
+      if (!list.length) { drained = true; continue; }
+      const low = v.pts[list[list.length - 1]];
+      let s = v.sync.length - 1, end = 0;
+      while (s > 0 && v.pts[v.sync[s]] > low) s--;
+      for (const i of list) end = Math.max(end, i);
+      picks = new Map(list.map(i => [Math.round(v.pts[i] * 1e6), v.pts[i]])); got = [];
+      const first = Math.min(v.sync[s] || 0, end), get = await v.read(first, end), keys = new Set(v.sync);
+      for (let i = first; i <= end; i++) {
+        while (alive && !failed && decoder.decodeQueueSize > 12) await sleep(2);
+        if (!alive) return;
+        if (failed) throw failed;
+        decoder.decode(new EncodedVideoChunk({ type: i === first || keys.has(i) ? 'key' : 'delta', timestamp: Math.round(v.pts[i] * 1e6), data: get(i) }));
+      }
+      await decoder.flush();
+      if (!alive) return;
+      got.sort((a, b) => b.u - a.u);
+      if (!got.length && !lapFrames && !lap) throw new Error('コマを取り出せません');
+      lapFrames += got.length; ready.push(...got);
+      limit = low - gap + 1e-4;
+    }
+  }
+
+  function tick() {
+    if (!alive) return;
+    raf = requestAnimationFrame(tick);
+    // 先頭に着いた（最後の区間を読んだあとでリピートを切った場合も、ここで終わる）
+    if (ready.length ? shown && ready[0].lap > shown.lap && !repeatOne : drained && !canWrap()) { halt(); onEnd(); return; }
+    if (audioClock && !useAudio()) { audioClock = false; base = null; sound.stop(); } // 電話などで音が止められた
+    if (!ready.length) { if (base) { base = null; sound.stop(); } return; } // 読み込み待ち。次のコマが来たら時計を合わせ直す
+    if (!base || base.s !== speed) {
+      const m = base ? mediaNow() : ready[0].u;
+      sound.stop();
+      base = { t: clock() + (base ? 0 : .12), m, s: speed };
+      sound.start(m);
+    }
+    const m = mediaNow();
+    let f = null;
+    while (ready.length && ready[0].u >= m) { if (f) self.free.push(f.c); f = ready.shift(); } // 遅れていたら、今の時刻のコマまで飛ばす
+    if (!f) return;
+    out.drawImage(f.c, 0, 0);
+    if (shown) self.free.push(shown.c);
+    shown = f; self.pos = Math.max(0, f.u + f.lap * dur);
+    onFrame();
+  }
+  load().catch(fail);
+  return self;
+}
+
+let reversing = false, reverser = null, revAfterSeek = false, revSeq = 0;
+const revCanvas = $('reverse');
+/** 動画が動いているか（通常の再生と逆再生の両方） */
+const moving = () => reversing || !video.paused;
+const nowPos = () => reversing && reverser ? reverser.pos : video.currentTime;
+function startReverse(at) {
+  stopReverse(false);
+  const v = videos[currentIdx], seq = ++revSeq;
+  if (!v) return;
+  const dur = isFinite(video.duration) ? video.duration : duration, mine = () => seq === revSeq && reversing;
+  reversing = true; reverser = { pos: at, halt() {} };
+  video.pause(); syncPlayIcon(); keepAwake(true); if (controlsShown()) showControls(true);
+  let told = 0;
+  const begin = blob => {
+    if (!mine()) return;
+    if (!blob || casting()) return stepBack(mine); // テレビへ送れるのは動画そのものだけなので、動画の位置を動かす方法にする
+    reverser = createReverser({
+      blob, from: at, dur, canvas: revCanvas,
+      onFrame: () => { revCanvas.hidden = false; const t = performance.now(); if (!seeking && mine() && t - told > 200) { told = t; showPos(reverser.pos); } },
+      onEnd: () => { if (mine()) { reverser.pos = 0; stopReverse(); } },
+      onError: () => { if (mine()) stepBack(mine); },
+    });
+  };
+  getBlob(v.id).then(begin, () => begin(null));
+}
+/** 予備の逆再生。実際に経った時間 × 再生速度のぶんだけ前へシークし、描画されたら次へ進む（コマ数は少ない） */
+async function stepBack(mine) {
+  let p = reverser.pos, last = performance.now();
+  reverser = { pos: p, halt() {} }; revCanvas.hidden = true;
+  while (mine()) {
+    if (p <= 0) { if (!repeatOne) return stopReverse(); p = duration; }
+    await sleep(Math.max(1, last + 33 - performance.now()));
+    if (!mine()) return;
+    const now = performance.now();
+    p = Math.max(0, p - (now - last) / 1000 * speed); last = now; reverser.pos = p;
+    const done = new Promise(r => video.addEventListener('seeked', r, { once: true }));
+    video.currentTime = p; if (!seeking) showPos(p);
+    await Promise.race([done, sleep(1000)]);
+  }
+}
+/** 逆再生を止める。settle なら動画の位置を合わせ、そのコマが出てから逆再生の映像を外す */
+function stopReverse(settle = true) {
+  if (!reversing) return;
+  const p = reverser.pos, seq = ++revSeq;
+  reversing = false; reverser.halt(); reverser = null;
+  if (watch) watch.last = p; // 戻った分は再生回数に数えない
+  if (settle) {
+    const done = new Promise(r => video.addEventListener('seeked', () => setTimeout(r, 60), { once: true }));
+    video.currentTime = p; showPos(p);
+    Promise.race([done, sleep(1500)]).then(() => { if (seq === revSeq) revCanvas.hidden = true; });
+    setTimeout(() => { if (!moving()) keepAwake(false); }, 300); if (playing) showControls(true);
+  }
+  syncPlayIcon();
+}
+/** ◀ボタン：逆再生を始める。逆再生中に押すと、その場で一時停止する */
+function toggleReverse() {
+  if (!hasVideo() || !video.videoWidth) return;
+  if (reversing) return stopReverse();
+  const p = video.currentTime;
+  if (p <= 0 && !repeatOne) return toast('動画の先頭です');
+  openAudio();
+  startReverse(p > 0 ? p : duration); // リピート中に先頭で押したら、最後から
+}
+/** ▶ボタン：逆再生中なら、その場所から通常の再生に切り替える */
+function playButton() {
+  if (!reversing) return togglePlay();
+  stopReverse(); video.play().catch(() => {});
 }
 
 // ===== 操作部：再生中は最後の操作から3秒で隠す =====
@@ -623,7 +1037,7 @@ const controlsShown = () => player.classList.contains('ctl');
 function showControls(on) {
   player.classList.toggle('ctl', on);
   clearTimeout(hideTimer);
-  if (on && !video.paused && !seeking) hideTimer = setTimeout(() => { if (!video.paused) showControls(false); }, 3000);
+  if (on && moving() && !seeking) hideTimer = setTimeout(() => { if (moving()) showControls(false); }, 3000);
 }
 for (const id of ['topBar', 'bottomBar']) $(id).addEventListener('pointerdown', () => showControls(true));
 
@@ -639,14 +1053,18 @@ let wake = null;
 /** 再生中は画面を消さない（使えない環境では何もしない） */
 async function keepAwake(on) {
   try {
-    if (on && !wake && navigator.wakeLock) { wake = await navigator.wakeLock.request('screen'); wake.onrelease = () => { wake = null; }; if (video.paused) keepAwake(false); }
+    if (on && !wake && navigator.wakeLock) { wake = await navigator.wakeLock.request('screen'); wake.onrelease = () => { wake = null; }; if (!moving()) keepAwake(false); }
     else if (!on && wake) await wake.release();
   } catch (e) {}
 }
-function syncPlayIcon() { setIcon($('playBtn'), video.paused ? ICON.play : ICON.pause); }
+/** 動いている向きのボタンが一時停止に変わり、反対側を押すと向きが変わる */
+function syncPlayIcon() {
+  setIcon($('playBtn'), video.paused || reversing ? ICON.play : ICON.pause);
+  setIcon($('revBtn'), reversing ? ICON.pause : ICON.play); $('revBtn').classList.toggle('flip', !reversing);
+}
 video.addEventListener('play', () => { syncPlayIcon(); if (controlsShown()) showControls(true); keepAwake(true); });
-video.addEventListener('pause', () => { syncPlayIcon(); keepAwake(false); if (playing && !video.ended) showControls(true); });
-video.addEventListener('timeupdate', () => { trackPlay(); if (!seeking) showPos(video.currentTime); });
+video.addEventListener('pause', () => { syncPlayIcon(); if (reversing) return; keepAwake(false); if (playing && !video.ended) showControls(true); });
+video.addEventListener('timeupdate', () => { if (reversing) return; trackPlay(); if (!seeking) showPos(video.currentTime); });
 video.addEventListener('loadedmetadata', () => { if (isFinite(video.duration)) duration = video.duration; showPos(video.currentTime); });
 video.addEventListener('ended', () => { // リピート中は loop で繰り返すので、ここに来るのは「次へ」のときだけ
   const i = neighborIndex(+1);
@@ -656,7 +1074,8 @@ video.addEventListener('ended', () => { // リピート中は loop で繰り返�
 video.addEventListener('error', () => { if (hasVideo() && video.getAttribute('src')) { toast('この動画は再生できませんでした'); showControls(true); } });
 
 $('backBtn').onclick = closePlayer;
-$('playBtn').onclick = togglePlay;
+$('playBtn').onclick = playButton;
+$('revBtn').onclick = toggleReverse;
 $('prevBtn').onclick = () => move(-1);
 $('nextBtn').onclick = () => move(+1);
 
@@ -673,6 +1092,7 @@ function seekFrom(e) {
 seekEl.addEventListener('pointerdown', e => {
   if (!hasVideo() || !duration || seeking) return;
   seeking = true; clearTimeout(hideTimer);
+  if (reversing) { revAfterSeek = true; stopReverse(); } // 離したら、その場所から逆再生を続ける
   try { seekEl.setPointerCapture(e.pointerId); } catch (x) {}
   seekFrom(e);
 });
@@ -680,7 +1100,9 @@ seekEl.addEventListener('pointermove', e => { if (seeking) seekFrom(e); });
 for (const ev of ['pointerup', 'pointercancel']) seekEl.addEventListener(ev, () => {
   if (!seeking) return;
   video.currentTime = seekTarget; // 離したら正確な位置へ
-  seeking = false; showControls(true);
+  seeking = false;
+  if (revAfterSeek) { revAfterSeek = false; startReverse(seekTarget); }
+  showControls(true);
 });
 seekEl.addEventListener('keydown', e => {
   const s = { ArrowLeft: -10, ArrowRight: 10 }[e.key];
@@ -688,8 +1110,10 @@ seekEl.addEventListener('keydown', e => {
 });
 function seekBy(s) {
   if (!hasVideo()) return;
-  const t = Math.max(0, Math.min(duration || Infinity, video.currentTime + s));
-  video.currentTime = t; showPos(t);
+  const back = reversing, t = Math.max(0, Math.min(duration || Infinity, nowPos() + s));
+  if (back) startReverse(t); // 逆再生中なら、移動した先から続ける
+  else video.currentTime = t;
+  showPos(t);
 }
 
 /** 0.05 刻みに丸め、0.25〜4.00 倍に収める。動画を切り替えても保つ */
@@ -766,10 +1190,12 @@ const swipeMaxY = dx => Math.max(55 * DP, Math.abs(dx) * 0.37);
 const EASE = 'cubic-bezier(.4,0,.2,1)'; // Android 版（FastOutSlowIn）と同じ緩急
 let scale = 1, panX = 0, panY = 0, slide = 0, closeDrag = 0, slideBusy = false;
 function applyTransform(ms = 0) {
-  video.style.transition = ms ? `transform ${ms}ms ${EASE}, opacity ${ms}ms ${EASE}` : 'none';
-  video.style.transform = `translate3d(${slide + panX}px, ${panY + closeDrag}px, 0) scale(${scale})`;
-  // 下へ引くほど少し薄くして、離せば一覧に戻ることを示す
-  video.style.opacity = 1 - Math.min(0.6, closeDrag / (player.clientHeight || 1));
+  for (const el of [video, revCanvas]) {
+    el.style.transition = ms ? `transform ${ms}ms ${EASE}, opacity ${ms}ms ${EASE}` : 'none';
+    el.style.transform = `translate3d(${slide + panX}px, ${panY + closeDrag}px, 0) scale(${scale})`;
+    // 下へ引くほど少し薄くして、離せば一覧に戻ることを示す
+    el.style.opacity = 1 - Math.min(0.6, closeDrag / (player.clientHeight || 1));
+  }
   $('zoomReset').hidden = scale <= 1.05;
 }
 function resetZoom() { scale = 1; panX = panY = 0; applyTransform(); }
@@ -937,6 +1363,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) return;
   const v = videos[currentIdx];
   pref.set('lastId', v ? v.id : null);
+  if (reversing) stopReverse();
   if (!casting()) video.pause(); // テレビに送っている間は止めない
 });
 // 読み込み直し（新しい版への更新）のときだけ、見ていた画面と位置に戻す
@@ -946,7 +1373,7 @@ if ('serviceWorker' in navigator) {
   let reloadPending = false;
   const had = !!navigator.serviceWorker.controller;
   const tryReload = () => {
-    if (!reloadPending || importing || dlg.open || !video.paused) return;
+    if (!reloadPending || importing || dlg.open || moving()) return;
     const v = videos[currentIdx];
     if (playing && v) try { sessionStorage.setItem(RESUME, JSON.stringify({ id: v.id, t: video.currentTime })); } catch (e) {}
     location.reload();
